@@ -123,8 +123,11 @@ pub fn rank_words_scored<N: AsRef<str>, W: AsRef<str>>(query: &str, items: &[(N,
         .filter_map(|(i, (name, words))| {
             let (name, words) = (name.as_ref(), words.as_ref());
             let lower = name.to_lowercase();
+            // A whole name, its start, or the start of one of its words beats letters scattered across words
+            // ("report" finds Quarterly report.pdf before Wireless Auto Import).
+            let word_start = || lower.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&ql));
             let by_name = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher).map(|s| {
-                s + if lower == ql { 400 } else if lower.starts_with(&ql) { 200 } else { 0 }
+                s + if lower == ql { 400 } else if lower.starts_with(&ql) { 200 } else if word_start() { 150 } else { 0 }
             });
             let score = match by_name {
                 Some(s) => s,
@@ -173,6 +176,12 @@ mod tests {
         // The command named Sleep beats an app that only lists "sleep" among its hidden words.
         assert!(c[0].0 > a[0].0 && c[0].1 == 0);
         assert!(rank_words_scored(" ", &apps, |_| 0).is_empty());
+    }
+
+    #[test]
+    fn a_word_in_the_name_beats_scattered_letters() {
+        let names = [("Wireless Auto Import", ""), ("Quarterly report.pdf", "")];
+        assert_eq!(rank_words_scored("report", &names, |_| 0)[0].1, 1);
     }
 
     #[test]

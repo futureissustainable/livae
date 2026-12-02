@@ -1,5 +1,6 @@
 import { siteForUrl } from './config.js'
 import { refreshFromLivae, currentSites, passMinutes, currentQuotes } from './livae.js'
+import { currentBlocks, blockForUrl, hostMatches } from './blocks.js'
 
 // Firefox exposes the promise-based `browser`; Chrome only `chrome`.
 const api = globalThis.browser ?? globalThis.chrome
@@ -46,6 +47,17 @@ function ruleFor (site, id) {
   }
 }
 
+// A hard block cancels the page (no host permission needed, so it works on any domain) and wins over a gate.
+const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+function blockRule (block, id) {
+  const condition = { requestDomains: block.domains, resourceTypes: ['main_frame', 'sub_frame'] }
+  if (block.paths?.length) {
+    condition.regexFilter = '^https?://[^/]+(' + block.paths.map(p => escapeRegex(p.replace(/\/$/, ''))).join('|') + ')([/?#]|$)'
+  }
+  return { id, priority: 2, action: { type: 'block' }, condition }
+}
+
 // Rules exist for every site that is not currently holding a pass. The site list can change (Livae), so the
 // old rules are removed by what is installed, not by what the list says now.
 async function syncRules (state) {
@@ -54,6 +66,7 @@ async function syncRules (state) {
     .map((site, i) => ({ site, id: i + 1 }))
     .filter(({ site }) => !passActive(state, site.id))
     .map(({ site, id }) => ruleFor(site, id))
+    .concat((await currentBlocks()).map((block, i) => blockRule(block, 1000 + i)))
   const installed = await api.declarativeNetRequest.getDynamicRules()
   await api.declarativeNetRequest.updateDynamicRules({
     removeRuleIds: installed.map(rule => rule.id),
@@ -99,6 +112,8 @@ api.alarms.onAlarm.addListener(async alarm => {
 // ---------- gate page API ----------
 
 async function gateInfo (url) {
+  const block = blockForUrl(url, await currentBlocks())
+  if (block) return { block: true, label: block.label }
   const site = siteForUrl(url, await currentSites())
   if (!site) return null
   const state = await readState()
@@ -112,10 +127,11 @@ async function gateInfo (url) {
 }
 
 async function grantPass (siteId) {
-  if (!(await currentSites()).some(site => site.id === siteId)) return { ok: false }
+  const site = (await currentSites()).find(site => site.id === siteId)
+  if (!site) return { ok: false }
   const state = await readState()
   state.counts[siteId] = (state.counts[siteId] || 0) + 1
-  state.passes[siteId] = Date.now() + (await passMinutes()) * 60_000
+  state.passes[siteId] = Date.now() + (await passMinutes(site)) * 60_000
   await writeState(state)
   await syncRules(state)
   api.alarms.create(PASS_ALARM + siteId, { when: state.passes[siteId] })
@@ -146,6 +162,10 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === 'gate:info') {
     gateInfo(message.url).then(sendResponse)
+    return true
+  }
+  if (message?.type === 'gate:path-blocks') {
+    currentBlocks().then(blocks => sendResponse(blocks.filter(b => b.paths?.length && hostMatches(b, String(message.host || '')))))
     return true
   }
   if (message?.type === 'gate:pass') {

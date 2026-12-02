@@ -41,22 +41,56 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=last).find(|&i| hay[i] == first && &hay[i + 1..i + needle.len()] == rest)
 }
 
+/// A match: (score with boost, folder depth, length of the name, index).
+type Hit = (u32, u16, usize, usize);
+
 /// Indices of the best `limit` entries, best first. Each entry is (lower-case name, folder depth); `boost(i)` (opened
 /// before, recently used) is asked only for matches and outranks the name; shallower, shorter names win ties.
 pub fn rank<'a>(query: &str, entries: impl Iterator<Item = (&'a str, u16)>, boost: impl Fn(usize) -> u32, limit: usize) -> Vec<usize> {
     let words = words(query);
-    let mut hits: Vec<(u32, u16, usize, usize)> = entries
-        .enumerate()
-        .filter_map(|(i, (name, depth))| Some((score(&words, name)? + boost(i), depth, name.len(), i)))
-        .collect();
+    let hits = entries.enumerate().filter_map(|(i, (name, depth))| Some((score(&words, name)? + boost(i), depth, name.len(), i))).collect();
+    best(hits, limit)
+}
+
+/// The best `limit` of `hits`, best first, as indices.
+fn best(mut hits: Vec<Hit>, limit: usize) -> Vec<usize> {
     // Only the best `limit` are sorted; the index breaks the last ties, as a stable sort of all hits would.
-    let order = |a: &(u32, u16, usize, usize), b: &(u32, u16, usize, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3));
+    let order = |a: &Hit, b: &Hit| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3));
     if limit < hits.len() {
         hits.select_nth_unstable_by(limit, order);
         hits.truncate(limit);
     }
     hits.sort_unstable_by(order);
     hits.into_iter().map(|h| h.3).collect()
+}
+
+/// `rank` for one list searched again on every keystroke (the file index): while the query only grows ("pro", then
+/// "proj", then "proj no"), a name can match only if it matched before, so only those are looked at again. Same
+/// results as `rank`. Keep one per list: it must see the same entries on every call.
+#[derive(Debug, Default)]
+pub struct Narrow {
+    /// The last query's words, the size of the list, and every entry that matched.
+    last: Option<(Vec<String>, usize, Vec<usize>)>,
+}
+
+impl Narrow {
+    /// As `rank`, over entries 0..`len` read through `entry`.
+    pub fn rank<'a>(&mut self, query: &str, len: usize, entry: impl Fn(usize) -> (&'a str, u16), boost: impl Fn(usize) -> u32, limit: usize) -> Vec<usize> {
+        let words = words(query);
+        // Every earlier word is inside a word of this query: whatever matches now matched then.
+        let before = self.last.take().filter(|(old, n, _)| *n == len && old.iter().all(|o| words.iter().any(|w| w.contains(o.as_str()))));
+        let hit = |i: usize| {
+            let (name, depth) = entry(i);
+            Some((score(&words, name)? + boost(i), depth, name.len(), i))
+        };
+        let hits: Vec<Hit> = match &before {
+            Some((_, _, matched)) => matched.iter().filter_map(|&i| hit(i)).collect(),
+            None => (0..len).filter_map(hit).collect(),
+        };
+        // A blank query matches nothing and says nothing about the next one.
+        self.last = (!words.is_empty()).then(|| (words, len, hits.iter().map(|h| h.3).collect()));
+        best(hits, limit)
+    }
 }
 
 #[cfg(test)]
@@ -78,6 +112,30 @@ mod tests {
         for (hay, needle) in [("résumé été.pdf", "été"), ("aaab", "ab"), ("ab", "abc"), ("x", ""), ("report", "rep"), ("my_report", "port")] {
             assert_eq!(find(hay.as_bytes(), needle.as_bytes()), if needle.is_empty() { None } else { hay.find(needle) }, "{hay} {needle}");
         }
+    }
+
+    #[test]
+    fn narrow_ranks_as_rank_does() {
+        let names: Vec<String> = ["report", "project notes", "pro", "notes_project", "résumé été", "old report", "report final v2", "x"]
+            .iter()
+            .flat_map(|n| (0..7).map(move |i| format!("{n}{}.{}", if i % 2 == 0 { "" } else { " copy" }, ["pdf", "md", "png"][i % 3])))
+            .collect();
+        let entry = |i: usize| (names[i].as_str(), (i % 5) as u16);
+        let boost = |i: usize| (i % 4 == 0) as u32 * 50;
+        let mut narrow = Narrow::default();
+        // Typing, deleting, a new word, a word typed in front, blanks, and the same query twice.
+        let typed = [
+            "p", "pr", "pro", "proj", "project", "project n", "project no", "project n", "proj", "", "r", "re", "rep pdf", "rep", "old rep", "é", "ét", "x",
+            "zz", "zzz", "  ", "pro", "pro", "no pro", "notes pro", "copy", "copy md", "final copy md",
+        ];
+        for q in typed {
+            for limit in [3, 100] {
+                let all = rank(q, names.iter().enumerate().map(|(i, n)| (n.as_str(), (i % 5) as u16)), boost, limit);
+                assert_eq!(narrow.rank(q, names.len(), entry, boost, limit), all, "{q}");
+            }
+        }
+        // Another list (a shorter one here) starts over.
+        assert_eq!(narrow.rank("pro", 3, entry, boost, 100), rank("pro", names.iter().take(3).enumerate().map(|(i, n)| (n.as_str(), (i % 5) as u16)), boost, 100));
     }
 
     #[test]

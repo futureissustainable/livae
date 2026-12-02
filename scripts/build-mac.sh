@@ -4,7 +4,7 @@
 # Build output stays outside the synced Code folder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="$HOME/.cache/cargo-target/livae"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target/livae}"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || { echo "Rust is missing: install it with https://rustup.rs (user-level, no sudo)"; exit 1; }
 cargo build --release -p livae-mac
@@ -15,7 +15,10 @@ rm -rf "$APP.new"
 mkdir -p "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources"
 cp assets/Livae.icns "$APP.new/Contents/Resources/Livae.icns"
 mkdir -p "$APP.new/Contents/Resources/Fonts" && cp assets/fonts/LivaeSans-*.ttf "$APP.new/Contents/Resources/Fonts/"   # Livae Sans (OFL)
-cp "$CARGO_TARGET_DIR/release/livae" "$APP.new/Contents/MacOS/Livae"
+# macOS draws an app's menus and switches by the SDK it was linked with. This one is the design's, whatever Xcode the
+# machine has, so an update built on GitHub looks like a copy built here.
+vtool -set-build-version macos 11.0 15.2 -replace -output "$APP.new/Contents/MacOS/Livae" "$CARGO_TARGET_DIR/release/livae" 2>/dev/null
+chmod 755 "$APP.new/Contents/MacOS/Livae"
 cat > "$APP.new/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

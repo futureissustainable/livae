@@ -48,6 +48,8 @@ pub struct Settings {
     pub currency: String,
     /// Text expansion: typed triggers become their snippet in any app (off until turned on).
     pub expansion: bool,
+    /// Look for a new version of Livae on GitHub when it starts and every hour (`crate::update`).
+    pub updates: bool,
     pub snippets: Vec<crate::snippets::Snippet>,
     pub quicklinks: Vec<crate::quicklinks::Quicklink>,
     /// Shortcuts for launcher commands by id: "left-half" = "Hyper+Left", "lock-screen" = "Ctrl+Opt+L".
@@ -80,6 +82,7 @@ impl Settings {
             journal: Journal::defaults_for(platform),
             currency: String::new(),
             expansion: false,
+            updates: true,
             snippets: crate::snippets::defaults(),
             quicklinks: crate::quicklinks::defaults(),
             hotkeys: BTreeMap::new(),
@@ -111,6 +114,8 @@ pub struct Breaks {
     pub notice_seconds: u32,
     /// Minutes "Delay" in the warning moves the coming break.
     pub delay_min: u32,
+    /// A chime when the warning appears, or when a break starts without one (Mateus, 03.11.2026).
+    pub sound: bool,
 }
 
 impl Default for Breaks {
@@ -128,6 +133,7 @@ impl Default for Breaks {
             natural_reset_min: 5,
             notice_seconds: 10,
             delay_min: 30,
+            sound: true,
         }
     }
 }
@@ -166,6 +172,10 @@ pub struct Journal {
     pub file: String,
     /// The daily Yes/No check-ins, in the order shown.
     pub habits: Vec<Habit>,
+    /// The daily brain games: eight short games to pick from in the evening note (`livae_core::games`).
+    pub games: bool,
+    /// While the note is snoozed, a small countdown capsule at the top of the screen; a click opens the note early.
+    pub snooze_pill: bool,
 }
 
 /// One daily check-in. `key` is its line name in the journal file ("Exercise: Yes"), so Vesper's entries keep
@@ -183,7 +193,7 @@ impl Journal {
             Platform::Mac => "~/Documents/Journal.md",
             Platform::Windows => "~\\Documents\\Journal.md",
         };
-        Self { enabled: false, at: "20:00".into(), snooze_min: 15, nag_min: 3, file: file.into(), habits: Vec::new() }
+        Self { enabled: false, at: "20:00".into(), snooze_min: 15, nag_min: 3, file: file.into(), habits: Vec::new(), games: true, snooze_pill: true }
     }
 
     /// When the prompt asks, and how long a snooze and a nag last.
@@ -222,8 +232,22 @@ pub fn load(path: &Path) -> Settings {
     std::fs::read_to_string(path).ok().and_then(|t| parse(&t)).unwrap_or_default()
 }
 
-/// Save with a comment header on top, swapped in atomically.
+/// Before the app saves over `path`: a file there that `readable` rejects (a typo made by hand, a damaged file) is
+/// copied to `settings.toml.bad`, so a change made in the app never destroys what was typed. A missing or empty file
+/// and one that reads fine are left alone.
+pub fn keep_aside(path: &Path, readable: impl FnOnce(&str) -> bool) {
+    let Ok(bytes) = std::fs::read(path) else { return };
+    if std::str::from_utf8(&bytes).is_ok_and(|t| t.trim().is_empty() || readable(t)) {
+        return;
+    }
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    let _ = std::fs::write(bad, bytes);
+}
+
+/// Save with a comment header on top, swapped in atomically. An unreadable file already there is kept aside first.
 pub fn save(path: &Path, settings: &Settings, header: &str) -> io::Result<()> {
+    keep_aside(path, |t| parse(t).is_some());
     let body = toml::to_string_pretty(settings).map_err(io::Error::other)?;
     crate::write_atomic(path, format!("{header}{body}").as_bytes())
 }
@@ -264,6 +288,15 @@ mod tests {
         assert_eq!(load(&path), s);
         std::fs::write(&path, "launcher = [").unwrap();
         assert_eq!(load(&path), Settings::default());
+        // Saving over a file that does not parse keeps it aside; a good or empty file leaves no copy.
+        let bad = dir.path().join("settings.toml.bad");
+        save(&path, &s, "").unwrap();
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "launcher = [");
+        std::fs::remove_file(&bad).unwrap();
+        save(&path, &s, "").unwrap();
+        std::fs::write(&path, " \n").unwrap();
+        save(&path, &s, "").unwrap();
+        assert!(!bad.exists());
     }
 
     #[test]
@@ -280,6 +313,13 @@ mod tests {
         let s = parse("glass = 0.5\n[breaks]\nmini_every_min = 90\n[journal]\nat = \"21:30\"\n").unwrap();
         assert_eq!((s.breaks.rules().every, s.breaks.mini_seconds, s.journal.schedule().at.to_string()), (5400.0, 20, "21:30:00".into()));
         assert_eq!(s.journal.habits, Journal::default().habits);
+        // The games and the snooze capsule are on unless turned off; a file from before them reads as on.
+        assert!(Journal::default().games && Journal::default().snooze_pill);
+        assert!(s.journal.games && s.journal.snooze_pill);
+        let off = parse("[journal]\nenabled = true\ngames = false\nsnooze_pill = false\n").unwrap().journal;
+        assert_eq!((off.enabled, off.games, off.snooze_pill, off.snooze_min), (true, false, false, 15));
+        let text = toml::to_string_pretty(&Settings::defaults_for(Platform::Windows)).unwrap();
+        assert!(text.contains("games = true") && text.contains("snooze_pill = true"), "{text}");
     }
 
     #[test]

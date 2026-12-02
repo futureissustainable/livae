@@ -15,12 +15,14 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
+use objc2::runtime::ProtocolObject;
 use objc2::{sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSEvent, NSFont, NSGlassEffectContainerView, NSImage,
-    NSImageScaling, NSImageView, NSPasteboard, NSPasteboardTypeString, NSTextAlignment, NSTextField, NSView, NSWorkspace,
+    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSDeviceRGBColorSpace, NSEvent, NSFont, NSGlassEffectContainerView,
+    NSGraphicsContext, NSImage, NSImageScaling, NSImageView, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+    NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
+use objc2_foundation::{ns_string, MainThreadMarker, NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
 use livae_core::history::{self, hash_of, Clip, History, Kind, MAX_IMAGE, MAX_TEXT};
 
 use crate::config;
@@ -61,20 +63,25 @@ struct Row {
     swatch: Retained<NSBox>,
     title: Retained<NSTextField>,
     detail: Retained<NSTextField>,
+    /// The item's age, or on the selected row what Enter does ("Paste", "Copy").
     time: Retained<NSTextField>,
     pin: Retained<NSImageView>,
+    /// The age the time label shows when the row is not selected.
+    age: std::cell::RefCell<String>,
 }
 
 pub struct Clipboard {
     mtm: MainThreadMarker,
-    panel: Retained<Panel>,
+    pub panel: Retained<Panel>,
     capsule: Glass,
     card: Glass,
     field: Retained<NSTextField>,
     caret: crate::caret::Caret,
     rows: Vec<Row>,
-    /// The selected row's band; one view that slides between rows.
-    band: Retained<NSBox>,
+    /// The selected row's lit lane; one view that slides between rows.
+    band: Retained<NSImageView>,
+    /// The hairline between the pinned items and the rest, and the row it sits on top of.
+    sep: (Retained<NSImageView>, Option<usize>),
     history: History,
     /// Indices into the history matching the query, in display order.
     shown: Vec<usize>,
@@ -156,6 +163,13 @@ fn clips_dir() -> PathBuf {
     d
 }
 
+/// The rows' small pictures, kept between runs so the list opens without reading a whole screenshot again.
+fn thumbs_dir() -> PathBuf {
+    let d = config::support_dir().join("clip-thumbs");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 fn store_file() -> PathBuf {
     config::support_dir().join("clipboard.json")
 }
@@ -166,11 +180,10 @@ pub fn install(mtm: MainThreadMarker) {
     let s = config::get();
 
     let capsule = Glass::tinted(mtm, FIELD_H / 2.0, s.glass.max(0.6), crate::glass::Tint::Capsule);
-    let (search_icon, field, _font) = ui::search_field(mtm, &controller, "Search clipboard", WIDTH, QUERY, FIELD_H);
-    if let Some(img) = ui::symbol("doc.on.clipboard") {
-        search_icon.setImage(Some(&img));
-    }
-    capsule.content.addSubview(&search_icon);
+    let (_icon, field, _font) = ui::search_field(mtm, &controller, "Search clipboard", WIDTH, QUERY, FIELD_H);
+    // The query starts on the items' text column (no icon in front: the rows have none either), as in the launcher.
+    let f = field.frame();
+    field.setFrame(NSRect::new(NSPoint::new(TEXT_X - 2.0, f.origin.y), NSSize::new(WIDTH - TEXT_X - 18.0, f.size.height)));
     capsule.content.addSubview(&field);
     let caret = crate::caret::Caret::new(mtm, &capsule.content, QUERY + 6.0);
 
@@ -178,9 +191,17 @@ pub fn install(mtm: MainThreadMarker) {
     let list = List::new(mtm, Owner::Clipboard);
     // No autoresizing: layout() sets the frame; a stretchy mask on top of that shrank it twice inside the glass.
     card.content.addSubview(&list);
-    let band = ui::band(mtm, 16.0);
-    band.setHidden(true);
+    // The card's shape clips the lane, which runs into the panel's edge.
+    list.setWantsLayer(true);
+    if let Some(layer) = list.layer() {
+        layer.setCornerRadius(CARD_RADIUS);
+        layer.setMasksToBounds(true);
+    }
+    let band = ui::lane(mtm);
     list.addSubview(&band);
+    let sep = ui::hairline(mtm, &ui::white(1.0));
+    sep.setHidden(true);
+    list.addSubview(&sep);
     let rows = (0..SLOTS)
         .map(|_| {
             let thumb = NSImageView::new(mtm);
@@ -208,11 +229,11 @@ pub fn install(mtm: MainThreadMarker) {
                 v.setHidden(true);
             }
             let pin = NSImageView::new(mtm);
-            pin.setImage(ui::symbol("pin.fill").as_deref());
+            pin.setImage(Some(&ui::icon(livae_core::icons::Icon::Pin, 12.0)));
             pin.setContentTintColor(Some(&ui::rgb(TERTIARY)));
             pin.setHidden(true);
             list.addSubview(&pin);
-            Row { thumb, swatch, title, detail, time, pin }
+            Row { thumb, swatch, title, detail, time, pin, age: std::cell::RefCell::new(String::new()) }
         })
         .collect();
 
@@ -243,6 +264,7 @@ pub fn install(mtm: MainThreadMarker) {
         field,
         rows,
         band,
+        sep: (sep, None),
         history,
         shown: Vec::new(),
         first: 0,
@@ -298,12 +320,20 @@ impl Clipboard {
         let image_first = (has("public.png") || has("public.tiff"))
             && string.as_deref().is_none_or(|t| t.trim().is_empty() || (!t.trim().contains(char::is_whitespace) && t.contains("://")));
         if has("public.file-url") {
-            let Some(url) = pb.stringForType(ns_string!("public.file-url")) else { return };
-            let Some(path) = NSURL::URLWithString(&url).and_then(|u| u.path()) else { return };
-            let path = path.to_string();
+            // Several files copied together are several pasteboard items: every one is kept, a path per line.
+            let mut urls: Vec<Retained<NSString>> =
+                pb.pasteboardItems().map(|items| items.iter().filter_map(|item| item.stringForType(ns_string!("public.file-url"))).collect()).unwrap_or_default();
+            if urls.is_empty() {
+                urls.extend(pb.stringForType(ns_string!("public.file-url")));
+            }
+            let paths: Vec<String> = urls.iter().filter_map(|url| NSURL::URLWithString(url).and_then(|u| u.path())).map(|p| p.to_string()).collect();
+            if paths.is_empty() {
+                return;
+            }
+            let text = paths.join("\n");
             clip.kind = Kind::File;
-            clip.hash = hash_of(path.as_bytes());
-            clip.text = path;
+            clip.hash = hash_of(text.as_bytes());
+            clip.text = text;
         } else if image_first {
             let Some(data) = pb.dataForType(ns_string!("public.png")).or_else(|| pb.dataForType(ns_string!("public.tiff"))) else { return };
             let Some(rep) = NSBitmapImageRep::imageRepWithData(&data) else { return };
@@ -322,6 +352,8 @@ impl Clipboard {
                 if std::fs::write(clips_dir().join(&name), &bytes).is_err() {
                     return;
                 }
+                // Its small picture is made now, not when the list next opens.
+                let _ = self.thumb(&name);
                 clip.image = Some(name);
             }
         } else if let Some(text) = string {
@@ -352,9 +384,10 @@ impl Clipboard {
 
     /// Delete image files no item uses any more, and their thumbnails.
     fn forget_images(&mut self, names: impl IntoIterator<Item = String>) {
-        let dir = clips_dir();
+        let (dir, small) = (clips_dir(), thumbs_dir());
         for name in names {
             let _ = std::fs::remove_file(dir.join(&name));
+            let _ = std::fs::remove_file(small.join(&name));
             self.thumbs.remove(&name);
         }
     }
@@ -375,6 +408,7 @@ impl Clipboard {
         self.filter();
         self.place();
         ui::present(&self.panel);
+        ui::test_backdrop(&self.panel);
         // It falls a short way onto its place at the text cursor.
         crate::motion::drop_in(&self.panel, &self.parts(), livae_core::motion::CLIP_DROP_Y);
         self.panel.makeFirstResponder(Some(&self.field));
@@ -384,8 +418,9 @@ impl Clipboard {
     /// What moves when the clipboard comes and goes: the capsule, the card, and each row on screen.
     fn parts(&self) -> crate::motion::Parts {
         use objc2::Message;
-        let rows = self.rows.iter().take(self.slots.len()).map(|r| {
-            [&*r.thumb as &NSView, &r.swatch, &r.title, &r.detail, &r.time, &r.pin].into_iter().map(|v| v.retain()).collect()
+        let rows = self.rows.iter().take(self.slots.len()).enumerate().map(|(slot, r)| {
+            let line = (self.sep.1 == Some(slot)).then_some(&*self.sep.0 as &NSView);
+            [&*r.thumb as &NSView, &r.swatch, &r.title, &r.detail, &r.time, &r.pin].into_iter().chain(line).map(|v| v.retain()).collect()
         });
         crate::motion::Parts { capsule: self.capsule.root.clone(), card: self.card.root.clone(), rows: rows.collect() }
     }
@@ -461,7 +496,10 @@ impl Clipboard {
             }
             Event::Key(k) => match k.chars().next().and_then(|c| c.to_digit(10)) {
                 Some(n) if n >= 1 && k.len() == 1 => {
-                    self.paste(self.first + n as usize - 1);
+                    // Rows differ in height: only the ones on screen have a number.
+                    if let Some(i) = livae_core::rows::shortcut_row(n as usize, self.first, self.slots.len()) {
+                        self.paste(i);
+                    }
                     true
                 }
                 _ => false,
@@ -525,6 +563,9 @@ impl Clipboard {
     fn filter(&mut self) {
         self.shown = self.history.order(&self.field.stringValue().to_string());
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
+        // After a delete or a clear the list never starts past its last full screen (it showed fewer rows than fit,
+        // or "no match" with items left).
+        self.first = self.shown.len().checked_sub(1).map_or(0, |last| self.first.min(self.first_ending_at(last)));
         self.layout();
     }
 
@@ -607,6 +648,16 @@ impl Clipboard {
         }
     }
 
+    /// The picture behind a clip is no longer on disk: the row goes and a line says why (Mateus, 11.11.2026).
+    fn image_gone(&mut self, i: usize) {
+        let image = self.history.remove(i).and_then(|c| c.image);
+        self.forget_images(image);
+        self.save();
+        self.filter();
+        let mouse = NSEvent::mouseLocation();
+        crate::hud::show("Image file is gone", NSPoint::new(mouse.x, mouse.y + 40.0));
+    }
+
     /// Put the item back on the clipboard and paste it into the app in front.
     fn paste(&mut self, display_index: usize) {
         self.put(display_index, true);
@@ -616,24 +667,41 @@ impl Clipboard {
     fn put(&mut self, display_index: usize, then_paste: bool) {
         let Some(&i) = self.shown.get(display_index) else { return };
         let clip = self.history.clips[i].clone();
+        // An image is read before the clipboard is emptied: when its file is gone, what was copied last stays.
+        let image = match (clip.kind, &clip.image) {
+            (Kind::Image, Some(name)) => match std::fs::read(clips_dir().join(name)) {
+                Ok(bytes) => Some(bytes),
+                Err(_) => return self.image_gone(i),
+            },
+            (Kind::Image, None) => return self.image_gone(i),
+            _ => None,
+        };
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
         match clip.kind {
             Kind::Image => {
-                let Some(name) = &clip.image else { return };
-                let Ok(bytes) = std::fs::read(clips_dir().join(name)) else { return };
-                let data = NSData::with_bytes(&bytes);
+                let data = NSData::with_bytes(image.as_deref().unwrap_or_default());
                 pb.setData_forType(Some(&data), ns_string!("public.png"));
                 if let Some(tiff) = NSImage::initWithData(NSImage::alloc(), &data).and_then(|img| img.TIFFRepresentation()) {
                     pb.setData_forType(Some(&tiff), ns_string!("public.tiff"));
                 }
             }
             Kind::File => {
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&clip.text));
-                if let Some(abs) = url.absoluteString() {
-                    pb.setString_forType(&abs, ns_string!("public.file-url"));
-                }
-                pb.setString_forType(&NSString::from_str(&clip.text), unsafe { NSPasteboardTypeString });
+                // Each file as its own item, the way Finder copies them: its address and its path as text.
+                let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = clip
+                    .text
+                    .lines()
+                    .filter(|path| !path.trim().is_empty())
+                    .map(|path| {
+                        let item = NSPasteboardItem::new();
+                        if let Some(abs) = NSURL::fileURLWithPath(&NSString::from_str(path)).absoluteString() {
+                            item.setString_forType(&abs, ns_string!("public.file-url"));
+                        }
+                        item.setString_forType(&NSString::from_str(path), unsafe { NSPasteboardTypeString });
+                        ProtocolObject::from_retained(item)
+                    })
+                    .collect();
+                pb.writeObjects(&NSArray::from_retained_slice(&items));
             }
             _ => {
                 pb.setString_forType(&NSString::from_str(&clip.text), unsafe { NSPasteboardTypeString });
@@ -673,8 +741,23 @@ impl Clipboard {
         if let Some(t) = self.thumbs.get(name) {
             return Some(t.clone());
         }
-        let path = clips_dir().join(name);
-        let img = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&path.to_string_lossy()))?;
+        let (path, saved) = (clips_dir().join(name), thumbs_dir().join(name));
+        let open = |p: &PathBuf| NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&p.to_string_lossy()));
+        // The small picture saved the first time this one was shown (never without its file).
+        let kept = if path.exists() { open(&saved).filter(|img| img.isValid()) } else { None };
+        let img = match kept {
+            Some(img) => img,
+            None => {
+                let full = open(&path)?;
+                match small(&full) {
+                    Some((img, png)) => {
+                        let _ = livae_core::write_atomic(&saved, &png);
+                        img
+                    }
+                    None => full,
+                }
+            }
+        };
         if self.thumbs.len() >= 64 {
             self.thumbs.clear();
         }
@@ -691,14 +774,29 @@ impl Clipboard {
         }
     }
 
-    /// Move the band to the selected row (sliding when `animate`) and show the times of the rows on screen.
+    /// Move the lane to the selected row (sliding when `animate`), its title white, and show the times of the rows
+    /// on screen.
     fn paint_selection(&self, animate: bool) {
-        for (slot, row) in self.rows.iter().enumerate() {
-            row.time.setHidden(self.shown.is_empty() || slot >= self.slots.len());
-        }
         let slot = self.selected.checked_sub(self.first).filter(|&s| !self.shown.is_empty() && s < self.slots.len());
+        // What Enter does, said once, at the selected row's end where its age was: paste when it can, else copy.
+        let action = if config::get().paste && crate::access::trusted() { "Paste \u{21a9}" } else { "Copy \u{21a9}" };
+        for (i, row) in self.rows.iter().enumerate() {
+            let listed = !self.shown.is_empty() && i < self.slots.len();
+            row.time.setHidden(!listed);
+            if listed {
+                let on = slot == Some(i);
+                row.title.setTextColor(Some(&ui::rgb(if on { livae_core::paint::SELECTED } else { TEXT })));
+                let age = row.age.borrow().clone();
+                row.time.setStringValue(&NSString::from_str(if on { action } else { &age }));
+                row.time.setTextColor(Some(&ui::rgb(if on { SECONDARY } else { TERTIARY })));
+                let time_w = { use objc2_app_kit::NSAttributedStringNSStringDrawing; row.time.attributedStringValue().size().width };
+                let p = row.pin.frame();
+                row.pin.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - time_w - 18.0, p.origin.y), p.size));
+            }
+        }
         match slot.map(|s| self.slots[s]) {
-            Some((y, h)) => crate::motion::slide(&self.band, NSRect::new(NSPoint::new(INSET, y), NSSize::new(WIDTH - 2.0 * INSET, h)), animate),
+            // From the card's left edge to the old band's right edge.
+            Some((y, h)) => ui::place_lane(&self.band, NSRect::new(NSPoint::new(0.0, y), NSSize::new(WIDTH - INSET, h)), animate),
             None => self.band.setHidden(true),
         }
         self.caret.place(&self.field);
@@ -735,9 +833,13 @@ impl Clipboard {
             row.title.setHidden(false);
             if empty {
                 let q = self.field.stringValue().to_string();
-                let msg = if self.history.clips.is_empty() { "Nothing copied yet".to_string() } else { format!("No copied item matches \u{201c}{}\u{201d}", q.trim()) };
+                let msg = if self.history.clips.is_empty() {
+                    "Nothing copied yet: what you copy shows up here".to_string()
+                } else {
+                    format!("No copied item matches \u{201c}{}\u{201d}", q.trim())
+                };
                 row.title.setStringValue(&NSString::from_str(&msg));
-                row.title.setTextColor(Some(&ui::rgb(TERTIARY)));
+                row.title.setTextColor(Some(&ui::rgb(SECONDARY)));
                 row.title.setFont(Some(&crate::font::regular(16.0)));
                 row.title.setFrame(NSRect::new(NSPoint::new(TEXT_X, mid - 11.0), NSSize::new(WIDTH - TEXT_X - EDGE, 22.0)));
                 continue;
@@ -749,13 +851,14 @@ impl Clipboard {
             let font = if clip.kind == Kind::Code { NSFont::monospacedSystemFontOfSize_weight(14.0, 0.0) } else { crate::font::regular(16.0) };
             row.title.setFont(Some(&font));
             row.time.setHidden(false);
-            row.time.setStringValue(&NSString::from_str(&history::ago(history::now(), clip.time)));
-            row.time.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - 56.0, mid - 9.0), NSSize::new(56.0, 18.0)));
+            *row.age.borrow_mut() = history::ago(history::now(), clip.time);
+            row.time.setStringValue(&NSString::from_str(&row.age.borrow()));
+            row.time.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - 72.0, mid - 9.0), NSSize::new(72.0, 18.0)));
             row.pin.setHidden(!clip.pinned);
             // The pin sits right before the time text, not before the time column.
             let time_w = { use objc2_app_kit::NSAttributedStringNSStringDrawing; row.time.attributedStringValue().size().width };
             row.pin.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - time_w - 18.0, mid - 6.0), NSSize::new(12.0, 12.0)));
-            let text_right = WIDTH - EDGE - 56.0 - 24.0;
+            let text_right = WIDTH - EDGE - 72.0 - 12.0;
             match clip.kind {
                 Kind::Image => {
                     // The picture starts where text starts, at its own shape.
@@ -787,8 +890,12 @@ impl Clipboard {
                 _ => {}
             }
             if clip.kind == Kind::File {
-                let path = std::path::Path::new(&clip.text);
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| clip.text.clone());
+                // The first file's name and folder; "+2" after the name when two more were copied with it.
+                let more = self.history.clips[visible[slot]].text.lines().filter(|l| !l.trim().is_empty()).count().saturating_sub(1);
+                let first = clip.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
+                let path = std::path::Path::new(first);
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| first.to_string());
+                let name = if more > 0 { format!("{name} +{more}") } else { name };
                 let folder = path.parent().map(|p| ui::tilde(&p.to_string_lossy())).unwrap_or_default();
                 row.title.setStringValue(&NSString::from_str(&name));
                 row.title.sizeToFit();
@@ -811,6 +918,60 @@ impl Clipboard {
             let tx = if clip.kind == Kind::Color { TEXT_X + 28.0 } else { TEXT_X };
             row.title.setFrame(NSRect::new(NSPoint::new(tx, mid - th / 2.0), NSSize::new(text_right - tx, th)));
         }
+        // With no query the pinned items come first: a hairline from the card's edge parts them from the rest.
+        let query = !self.field.stringValue().to_string().trim().is_empty();
+        let pinned = |slot: usize| visible.get(slot).is_some_and(|&i| self.history.clips[i].pinned);
+        self.sep.1 = (1..visible.len()).find(|&slot| !query && pinned(slot - 1) && !pinned(slot));
+        self.sep.0.setHidden(self.sep.1.is_none());
+        if let Some(slot) = self.sep.1 {
+            let (bottom, h) = self.slots[slot];
+            self.sep.0.setFrame(NSRect::new(NSPoint::new(0.0, bottom + h - 0.5), NSSize::new(WIDTH, 1.0)));
+        }
         self.paint_selection(false);
     }
+}
+
+/// `full` drawn once at the size a row shows it (at 2x, in the file's own colour space), so the list keeps that
+/// small picture and not every whole screenshot: a 3456 x 2234 one takes 31 MB once it is drawn. With it, the same
+/// picture as a PNG file. None when the picture is that small already or cannot be redrawn; the row then shows
+/// `full` itself.
+fn small(full: &NSImage) -> Option<(Retained<NSImage>, Vec<u8>)> {
+    let rep = full.representations().firstObject()?.downcast::<NSBitmapImageRep>().ok()?;
+    let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let k = (2.0 * THUMB_W / w as f64).min(2.0 * THUMB_H / h as f64);
+    if k >= 1.0 {
+        return None;
+    }
+    let (tw, th) = (((w as f64 * k).round() as isize).max(1), ((h as f64 * k).round() as isize).max(1));
+    let plain = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            tw,
+            th,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let out = plain.bitmapImageRepByRetaggingWithColorSpace(&rep.colorSpace())?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&out)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    full.drawInRect(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(tw as f64, th as f64)));
+    context.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    // The picture keeps the size the file gives it, so a row lays it out as before.
+    out.setSize(full.size());
+    let img = NSImage::initWithSize(NSImage::alloc(), full.size());
+    img.addRepresentation(&out);
+    let png = unsafe { out.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?;
+    Some((img, png.to_vec()))
 }

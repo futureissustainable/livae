@@ -125,6 +125,14 @@ async function start () {
     if (event.key === 'Escape') { event.preventDefault(); leave() }
   })
 
+  // A hard block: the quote, the reason and a way back; no countdown and no way through.
+  if (info?.block) {
+    timerEl.remove()
+    metaEl.textContent = info.label + ' is blocked'
+    leaveEl.textContent = 'Go back'
+    return
+  }
+
   // Opened directly, or a site that is no longer gated: just the quote.
   if (!info) {
     timerEl.remove()

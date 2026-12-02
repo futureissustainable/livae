@@ -68,6 +68,7 @@ pub fn show(text: &str, at: NSPoint) {
         hud.glass.root.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, H)));
         let was = crate::motion::shown(&hud.panel);
         hud.panel.orderFrontRegardless();
+        ui::test_backdrop(&hud.panel);
         if !was {
             crate::motion::show(&hud.panel, crate::motion::Kind::Bloom);
         }
@@ -76,6 +77,10 @@ pub fn show(text: &str, at: NSPoint) {
         hud.shown += 1;
         hud.shown
     });
+    // An offscreen test copy keeps it up, so a check can capture it.
+    if crate::app::offscreen() {
+        return;
+    }
     let after = dispatch2::DispatchTime::NOW.time(1_400_000_000);
     let _ = dispatch2::DispatchQueue::main().after(after, move || {
         HUD.with(|h| {

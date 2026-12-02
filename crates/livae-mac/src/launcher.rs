@@ -19,11 +19,13 @@ use objc2::{sel, MainThreadOnly};
 use livae_core::answers::Answer;
 use livae_core::commands::{Command, Def};
 use livae_core::quicklinks::{self, Hit};
+use livae_core::row_menu::{self, Action};
 use livae_core::rows::{self, Extra, Own};
 use livae_core::search::rank_words_scored;
 use livae_core::settings::Platform;
+use livae_core::icons::Icon;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBox, NSEvent, NSFont, NSGlassEffectContainerView, NSImage, NSImageView, NSPasteboard, NSPasteboardTypeString,
+    NSAutoresizingMaskOptions, NSEvent, NSFont, NSGlassEffectContainerView, NSImage, NSImageView, NSPasteboard, NSPasteboardTypeString,
     NSRunningApplication, NSTextAlignment, NSTextField, NSView, NSWorkspace,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRange, NSRect, NSSize, NSString, NSURL};
@@ -52,6 +54,8 @@ const TEXT_X: f64 = 56.0;
 const MAX_ROWS: usize = livae_core::settings::RESULTS_MAX;
 const MAX_ITEMS: usize = 40;
 const CARD_RADIUS: f64 = 24.0;
+/// The selected row's action word ("Open", "Copy"), right-aligned at the row's end.
+const HINT_W: f64 = 80.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scope {
@@ -88,20 +92,23 @@ struct Row {
     hint: Retained<NSTextField>,
 }
 
+/// A file search under way: its ticket and its mdfind processes.
+type Searching = (u64, Vec<std::process::Child>);
+
 pub struct Launcher {
     mtm: MainThreadMarker,
-    panel: Retained<Panel>,
+    pub panel: Retained<Panel>,
     capsule: Glass,
     card: Glass,
     field: Retained<NSTextField>,
     field_font: Retained<NSFont>,
     search_icon: Retained<NSImageView>,
     caret: crate::caret::Caret,
-    /// What Enter does, written after the query: "– Open Safari".
-    hint: Retained<NSTextField>,
     rows: Vec<Row>,
-    /// The selected row's band; one view that slides between rows.
-    band: Retained<NSBox>,
+    /// The selected row's lit lane; one view that slides between rows.
+    band: Retained<NSImageView>,
+    /// Hairlines between the empty search's groups, and the row each sits on top of.
+    seps: Vec<(Retained<NSImageView>, Option<usize>)>,
     apps: Vec<App>,
     names: Vec<String>,
     usage: Usage,
@@ -110,8 +117,8 @@ pub struct Launcher {
     files: Vec<PathBuf>,
     /// Bumped on every edit; a file search whose ticket is stale is dropped.
     generation: Arc<AtomicU64>,
-    /// The mdfind running for the newest search (its ticket), killed as soon as the text changes.
-    running: Arc<std::sync::Mutex<Option<(u64, std::process::Child)>>>,
+    /// The mdfinds running for the newest search, killed as soon as the text changes.
+    running: Arc<std::sync::Mutex<Option<Searching>>>,
     /// True while a file search for the current text is running.
     searching: bool,
     scope: Scope,
@@ -185,10 +192,6 @@ pub fn install(mtm: MainThreadMarker) {
     let capsule = Glass::tinted(mtm, FIELD_H / 2.0, s.glass.max(0.35), crate::glass::Tint::Capsule);
     let (search_icon, field, field_font) = ui::search_field(mtm, &controller, "Search apps and files", WIDTH, QUERY, FIELD_H);
     capsule.content.addSubview(&search_icon);
-    let hint = ui::label(mtm, QUERY, TERTIARY);
-    hint.setFont(Some(&field_font));
-    hint.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
-    capsule.content.addSubview(&hint);
     capsule.content.addSubview(&field);
 
     let capsule_content = capsule.content.clone();
@@ -196,9 +199,22 @@ pub fn install(mtm: MainThreadMarker) {
     let list = List::new(mtm, Owner::Launcher);
     // No autoresizing: layout() sets the frame; a stretchy mask on top of that shrank it twice inside the glass.
     card.content.addSubview(&list);
-    let band = ui::band(mtm, CARD_RADIUS - INSET);
-    band.setHidden(true);
+    // The card's shape clips the lane, which runs into the panel's edge.
+    list.setWantsLayer(true);
+    if let Some(layer) = list.layer() {
+        layer.setCornerRadius(CARD_RADIUS);
+        layer.setMasksToBounds(true);
+    }
+    let band = ui::lane(mtm);
     list.addSubview(&band);
+    let seps = (0..2)
+        .map(|_| {
+            let line = ui::hairline(mtm, &ui::white(1.0));
+            line.setHidden(true);
+            list.addSubview(&line);
+            (line, None)
+        })
+        .collect();
     let rows = (0..MAX_ROWS)
         .map(|_| {
             let icon = NSImageView::new(mtm);
@@ -241,9 +257,9 @@ pub fn install(mtm: MainThreadMarker) {
         field_font,
         search_icon,
         caret: crate::caret::Caret::new(mtm, &capsule_content, QUERY + 6.0),
-        hint,
         rows,
         band,
+        seps,
         apps,
         names,
         usage: Usage::load(),
@@ -319,6 +335,7 @@ impl Launcher {
         self.panel.setFrameOrigin(NSPoint::new(x, self.top - FIELD_H));
         self.query_changed();
         ui::present(&self.panel);
+        ui::test_backdrop(&self.panel);
         crate::motion::drop_in(&self.panel, &self.parts(), livae_core::motion::DROP_Y);
         self.panel.makeFirstResponder(Some(&self.field));
         self.paint_field();
@@ -408,7 +425,9 @@ impl Launcher {
             }
             Event::Key(k) => match k.chars().next().and_then(|c| c.to_digit(10)) {
                 Some(n) if n >= 1 && k.len() == 1 => {
-                    self.open_index(self.first + n as usize - 1);
+                    if let Some(i) = rows::shortcut_row(n as usize, self.first, config::get().rows()) {
+                        self.open_index(i);
+                    }
                     true
                 }
                 _ => false,
@@ -420,18 +439,20 @@ impl Launcher {
         }
     }
 
-    /// Right click on an app or a file: open, show in Finder, copy the path.
+    /// Right click on an app or a file: open, show in Finder, copy the path, move to the Trash.
     pub fn menu_items(&mut self, y: f64) -> Vec<(&'static str, isize)> {
         let slot = ((self.card_h - INSET - y) / ROW_H).floor();
         if slot < 0.0 {
             return Vec::new();
         }
         let i = self.first + slot as usize;
-        let items = match self.items.get(i) {
-            Some(Item::App(_)) => vec![("Open", 11), ("Show in Finder", 12)],
-            Some(Item::File(_)) => vec![("Open", 11), ("Show in Finder", 12), ("Copy Path", 13)],
+        let row = match self.items.get(i) {
+            Some(Item::App(a)) if self.apps[*a].url.is_some() => row_menu::Row::System { program: false },
+            Some(Item::App(a)) => row_menu::Row::App { file: Some(&self.apps[*a].path), elevates: false },
+            Some(Item::File(p)) => row_menu::Row::File { path: p, dir: p.is_dir() },
             _ => return Vec::new(),
         };
+        let items = row_menu::actions(row, Platform::Mac).into_iter().map(|a| (a.label(Platform::Mac), 11 + a.id() as isize)).collect();
         self.selected = i;
         self.paint_selection(false);
         items
@@ -443,21 +464,38 @@ impl Launcher {
             Some(Item::File(p)) => p.clone(),
             _ => return,
         };
-        match tag {
-            11 => self.open_index(self.selected),
-            12 => {
+        let Some(action) = u32::try_from(tag - 11).ok().and_then(Action::from_id) else { return };
+        match action {
+            Action::Open => self.open_index(self.selected),
+            Action::Reveal => {
                 let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
                 NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&objc2_foundation::NSArray::from_retained_slice(&[url]));
                 self.hide();
             }
-            13 => {
+            Action::CopyPath => {
                 let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
                 pb.clearContents();
                 pb.setString_forType(&NSString::from_str(&path.to_string_lossy()), unsafe { objc2_app_kit::NSPasteboardTypeString });
                 let f = self.panel.frame();
                 crate::hud::show("Path copied", NSPoint::new(f.origin.x + WIDTH / 2.0, f.origin.y + f.size.height - FIELD_H / 2.0));
             }
-            _ => {}
+            Action::Trash => {
+                // As Finder's Move to Trash (Put Back works); the row goes at once, a refusal says so.
+                let f = self.panel.frame();
+                crate::list::trash(&path, NSPoint::new(f.origin.x + WIDTH / 2.0, f.origin.y + f.size.height - FIELD_H / 2.0));
+                self.files.retain(|p| *p != path);
+                if let Some(a) = self.apps.iter().position(|a| a.path == path && a.url.is_none()) {
+                    self.apps.remove(a);
+                    self.names.remove(a);
+                }
+                let q = self.field.stringValue().to_string();
+                self.rebuild(&q);
+                if self.selected >= config::get().rows() {
+                    self.first = self.selected + 1 - config::get().rows();
+                    self.layout();
+                }
+            }
+            Action::RunAsAdmin | Action::Uninstall => {}
         }
     }
 
@@ -491,16 +529,16 @@ impl Launcher {
 
     fn set_scope(&mut self, scope: Scope) {
         self.scope = scope;
-        let (text, symbol) = match scope {
+        let (text, icon) = match scope {
             Scope::All => ("Search apps and files", None),
-            Scope::Apps => ("Search applications", Some("square.grid.2x2")),
-            Scope::Files => ("Search files by name", Some("folder")),
+            Scope::Apps => ("Search applications", Some(Icon::LayoutGrid)),
+            Scope::Files => ("Search files by name", Some(Icon::Folder)),
         };
         self.field.setPlaceholderAttributedString(Some(&ui::placeholder(text, &self.field_font)));
         // No icon for the plain search, as in Spotlight; a scope shows its icon before the query.
-        self.search_icon.setHidden(symbol.is_none());
-        if let Some(img) = symbol.and_then(ui::symbol) {
-            self.search_icon.setImage(Some(&img));
+        self.search_icon.setHidden(icon.is_none());
+        if let Some(icon) = icon {
+            self.search_icon.setImage(Some(&ui::icon(icon, 20.0)));
         }
         let f = self.field.frame();
         self.field.setFrame(NSRect::new(NSPoint::new(FIELD_X, f.origin.y), NSSize::new(WIDTH - FIELD_X - EDGE - 8.0, f.size.height)));
@@ -509,42 +547,30 @@ impl Launcher {
     /// What moves when the search comes and goes: the capsule, the card, and each row on screen.
     fn parts(&self) -> crate::motion::Parts {
         use objc2::Message;
-        let rows = self.rows.iter().filter(|r| !r.title.isHidden()).map(|r| {
-            [&*r.icon as &NSView, &r.title, &r.detail, &r.hint].into_iter().map(|v| v.retain()).collect()
+        let rows = self.rows.iter().enumerate().filter(|(_, r)| !r.title.isHidden()).map(|(slot, r)| {
+            let line = self.seps.iter().filter(|(_, at)| *at == Some(slot)).map(|(l, _)| &**l as &NSView);
+            [&*r.icon as &NSView, &r.title, &r.detail, &r.hint].into_iter().chain(line).map(|v| v.retain()).collect()
         });
         crate::motion::Parts { capsule: self.capsule.root.clone(), card: self.card.root.clone(), rows: rows.collect() }
     }
 
-    /// What Enter does with the selected row, for the hint after the query.
-    fn enter_hint(&self) -> Option<String> {
-        let item = self.items.get(self.selected)?;
-        let (title, _) = self.texts(self.selected, item);
-        Some(match item {
-            Item::App(_) | Item::File(_) => format!("Open {title}"),
-            Item::Answer(_) => "Copy".into(),
-            Item::Quick(_) | Item::Command(_) | Item::Web(_) => title,
-            Item::Snippet(_) => "Type it".into(),
-            Item::Own(_) => format!("Open {title}"),
-            Item::Scope { title, .. } => format!("Show {title}"),
-            Item::AllowFolders | Item::Searching | Item::Empty => return None,
-        })
+    /// What Enter does to `item`, said once, at the end of the selected row.
+    fn action(&self, item: &Item) -> &'static str {
+        match item {
+            Item::App(_) | Item::File(_) | Item::Own(_) | Item::Quick(_) => "Open",
+            Item::Scope { .. } => "Show",
+            Item::Answer(_) => "Copy",
+            Item::Command(_) => "Run",
+            Item::Snippet(_) => "Type",
+            Item::Web(_) => "Search",
+            Item::AllowFolders => "Allow",
+            Item::Searching | Item::Empty => "",
+        }
     }
 
-    /// The caret at the insertion point and, after the query, what Enter does.
+    /// The caret at the insertion point; the capsule holds only the query.
     fn paint_field(&self) {
         self.caret.place(&self.field);
-        let q = self.field.stringValue().to_string();
-        let hint = (!q.trim().is_empty()).then(|| self.enter_hint()).flatten();
-        let end = crate::caret::text_end(&self.field);
-        match (hint, end) {
-            (Some(h), Some(x)) if WIDTH - EDGE - (x + 10.0) >= 80.0 => {
-                let f = self.field.frame();
-                self.hint.setStringValue(&NSString::from_str(&format!("\u{2013} {h}")));
-                self.hint.setFrame(NSRect::new(NSPoint::new(x + 10.0, f.origin.y), NSSize::new(WIDTH - EDGE - (x + 10.0), f.size.height)));
-                self.hint.setHidden(false);
-            }
-            _ => self.hint.setHidden(true),
-        }
     }
 
     fn leave_scope_if_empty(&mut self) -> bool {
@@ -622,11 +648,18 @@ impl Launcher {
                         })
                     }));
                 }
+                if self.scope == Scope::All {
+                    // Files join the same order by how well their names match, so a file named with the typed word
+                    // comes before an app that only has its letters scattered.
+                    let names: Vec<(String, &str)> = self.files.iter().take(6).map(|p| (p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), "")).collect();
+                    ranked.extend(rank_words_scored(q, &names, |_| 0).into_iter().map(|(sc, i)| (sc, Item::File(self.files[i].clone()))));
+                }
                 ranked.sort_by_key(|(sc, _)| std::cmp::Reverse(*sc));
                 items.extend(ranked.into_iter().map(|(_, item)| item));
             }
-            let file_cap = if self.scope == Scope::Files { MAX_ITEMS } else { 6 };
-            items.extend(self.files.iter().take(file_cap).cloned().map(Item::File));
+            if self.scope == Scope::Files {
+                items.extend(self.files.iter().take(MAX_ITEMS).cloned().map(Item::File));
+            }
             if self.searching && self.files.is_empty() && self.scope == Scope::Files {
                 items.push(Item::Searching);
             }
@@ -654,10 +687,11 @@ impl Launcher {
         let counter = self.generation.clone();
         let roots = config::get().roots();
         let running = self.running.clone();
-        if let Some((_, mut old)) = running.lock().ok().and_then(|mut r| r.take()) {
+        for mut old in running.lock().ok().and_then(|mut r| r.take()).into_iter().flat_map(|(_, old)| old) {
             let _ = old.kill();
             let _ = old.wait();
         }
+        let asked = std::time::Instant::now();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(120));
             if counter.load(Ordering::SeqCst) != ticket {
@@ -675,56 +709,76 @@ impl Launcher {
             for root in &roots {
                 queries.push((false, vec!["-onlyin".into(), root.into(), named.clone().into()]));
             }
-            let mut found: Vec<(bool, PathBuf)> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for (recent, args) in queries {
-                let mut kept = 0;
+            // Every query runs at once: each takes about a third of a second whatever it finds (Spotlight's own
+            // wait). A query may count 60 new files; the ones before it can have taken at most 60 each, so that many
+            // more lines are read from it, and the lines are then counted in the queries' own order, as when they
+            // ran in turn.
+            let mut children = Vec::new();
+            let mut readers = Vec::new();
+            for (i, (_, args)) in queries.iter().enumerate() {
                 let Ok(mut child) = std::process::Command::new("/usr/bin/mdfind")
-                    .args(&args)
+                    .args(args)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
                     .spawn()
                 else {
+                    readers.push(None);
                     continue;
                 };
                 let out = child.stdout.take();
-                {
-                    let Ok(mut slot) = running.lock() else { return };
-                    if counter.load(Ordering::SeqCst) != ticket {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                    // Killing a newer search's process ends its read; ours replaces it.
-                    if let Some((_, mut old)) = slot.replace((ticket, child)) {
-                        let _ = old.kill();
-                        let _ = old.wait();
-                    }
-                }
-                if let Some(out) = out {
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
+                children.push(child);
+                let counter = counter.clone();
+                readers.push(Some(std::thread::spawn(move || {
+                    let mut lines = Vec::new();
+                    for line in out.into_iter().flat_map(|out| BufReader::new(out).lines().map_while(Result::ok)) {
                         let hidden = line.split('/').any(|part| part.starts_with('.') || NOISE.contains(&part)) || line.contains("/Library/");
-                        if !hidden && !line.ends_with(".app") && !line.contains(".app/") && seen.insert(line.clone()) {
-                            found.push((recent, PathBuf::from(line)));
-                            kept += 1;
+                        if !hidden && !line.ends_with(".app") && !line.contains(".app/") {
+                            lines.push(line);
                         }
-                        if kept >= 60 || counter.load(Ordering::SeqCst) != ticket {
+                        if lines.len() >= 60 * (i + 1) || counter.load(Ordering::SeqCst) != ticket {
                             break;
                         }
                     }
+                    lines
+                })));
+            }
+            {
+                let Ok(mut slot) = running.lock() else { return };
+                // Killing a search's processes ends its reads; a newer search replaces them with its own.
+                let old = if counter.load(Ordering::SeqCst) != ticket { Some(children) } else { slot.replace((ticket, children)).map(|(_, old)| old) };
+                for mut child in old.into_iter().flatten() {
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
-                if let Ok(mut slot) = running.lock()
-                    && slot.as_ref().is_some_and(|(t, _)| *t == ticket)
-                        && let Some((_, mut c)) = slot.take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
-                        }
-                if counter.load(Ordering::SeqCst) != ticket {
-                    return;
+            }
+            let mut found: Vec<(bool, PathBuf)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for ((recent, args), reader) in queries.iter().zip(readers) {
+                let mut kept = 0;
+                for line in reader.and_then(|r| r.join().ok()).unwrap_or_default() {
+                    if kept >= 60 {
+                        break;
+                    }
+                    if seen.insert(line.clone()) {
+                        found.push((*recent, PathBuf::from(line)));
+                        kept += 1;
+                    }
                 }
                 if std::env::var_os("LIVAE_DEBUG").is_some() {
                     eprintln!("mdfind recent={recent} kept={kept} args={args:?}");
                 }
+            }
+            if let Ok(mut slot) = running.lock()
+                && slot.as_ref().is_some_and(|(t, _)| *t == ticket)
+                && let Some((_, children)) = slot.take()
+            {
+                for mut child in children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            if counter.load(Ordering::SeqCst) != ticket {
+                return;
             }
             // Opened before, then names that start with the query, then shorter paths.
             let ql = q.to_lowercase();
@@ -734,6 +788,9 @@ impl Launcher {
             });
             let mut found: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
             found.truncate(MAX_ITEMS / 2);
+            if std::env::var_os("LIVAE_DEBUG").is_some() {
+                eprintln!("files found={} ms={}", found.len(), asked.elapsed().as_millis());
+            }
             dispatch2::DispatchQueue::main().exec_async(move || with(|l| l.files_arrived(ticket, found)));
         });
     }
@@ -745,7 +802,20 @@ impl Launcher {
         self.searching = false;
         self.files = files;
         let q = self.field.stringValue().to_string();
-        self.rebuild(&q);
+        self.rebuild_keeping_selection(&q);
+    }
+
+    /// Build the list again for the same query (file results came in): the row the user moved to stays selected
+    /// when files slot in above it. On the first row the selection stays on top, with the best match.
+    fn rebuild_keeping_selection(&mut self, q: &str) {
+        let kept = self.items.get(self.selected).filter(|_| self.selected > 0).map(|item| self.texts(self.selected, item));
+        self.rebuild(q);
+        let found = kept.and_then(|kept| (0..self.items.len()).find(|&i| self.texts(i, &self.items[i]) == kept));
+        if let Some(i) = found.filter(|&i| i != self.selected) {
+            self.selected = i;
+            self.first = (i + 1).saturating_sub(config::get().rows());
+            self.layout();
+        }
     }
 
     /// Scroll the list by `by` rows (the wheel or a trackpad); the selection stays among the rows on screen.
@@ -900,7 +970,10 @@ impl Launcher {
                 let short: String = line.chars().take(60).collect();
                 (if short.len() < line.len() { format!("{short}…") } else { short }, x.trigger.clone())
             }
-            Item::Web(_) => ("Search the web".to_string(), String::new()),
+            Item::Web(q) => (
+                format!("Search the web for \u{201c}{q}\u{201d}"),
+                if self.items.len() == 1 { "Nothing on this Mac matches".to_string() } else { String::new() },
+            ),
             Item::AllowFolders => ("Include Desktop, Documents and Downloads".to_string(), String::new()),
             Item::Searching => ("Searching files…".to_string(), String::new()),
             Item::Empty => (
@@ -925,7 +998,8 @@ impl Launcher {
         img
     }
 
-    /// Move the band to the selected row (sliding when `animate`) and show the ⌘ numbers while ⌘ is held.
+    /// Move the lane to the selected row (sliding when `animate`), its title white, and show the ⌘ numbers while
+    /// ⌘ is held.
     fn paint_selection(&self, animate: bool) {
         let cmd = CMD.with(|c| c.get());
         let mut band = None;
@@ -933,21 +1007,26 @@ impl Launcher {
             let i = self.first + slot;
             let item = self.items.get(i);
             let selectable = !matches!(item, Some(Item::Empty | Item::Searching) | None);
-            if i == self.selected && selectable && slot < config::get().rows().min(self.items.len().saturating_sub(self.first)) {
+            let on = i == self.selected && selectable && slot < config::get().rows().min(self.items.len().saturating_sub(self.first));
+            if on {
+                // From the card's left edge to the old band's right edge.
                 let y = self.card_h - INSET - (slot as f64 + 1.0) * ROW_H;
-                band = Some(NSRect::new(NSPoint::new(INSET, y), NSSize::new(WIDTH - 2.0 * INSET, ROW_H)));
+                band = Some(NSRect::new(NSPoint::new(0.0, y), NSSize::new(WIDTH - INSET, ROW_H)));
             }
-            let hint = if !selectable {
-                String::new()
-            } else if cmd {
-                format!("⌘{}", slot + 1)
-            } else {
-                String::new()
+            if selectable {
+                row.title.setTextColor(Some(&ui::rgb(if on { livae_core::paint::SELECTED } else { TEXT })));
+            }
+            let hint = match item {
+                _ if !selectable => String::new(),
+                _ if cmd => format!("⌘{}", slot + 1),
+                // The action and its key, as a menu shows a shortcut: "Open ↩".
+                Some(item) if on && !self.action(item).is_empty() => format!("{} \u{21a9}", self.action(item)),
+                _ => String::new(),
             };
             row.hint.setStringValue(&NSString::from_str(&hint));
         }
         match band {
-            Some(r) => crate::motion::slide(&self.band, r, animate),
+            Some(r) => ui::place_lane(&self.band, r, animate),
             None => self.band.setHidden(true),
         }
         self.paint_field();
@@ -986,16 +1065,19 @@ impl Launcher {
             let index = self.first + slot;
             let item = self.items[index].clone();
             let (title, detail) = self.texts(index, &item);
-            let symbol = match &item {
-                Item::Quick(_) => Some("link"),
-                Item::Command(d) => Some(if matches!(d.command, Command::Window(_)) { "macwindow" } else { "power" }),
-                Item::Snippet(_) => Some("text.quote"),
+            let icon = match &item {
+                Item::Scope { scope: Scope::Files, .. } | Item::AllowFolders => Some(Icon::Folder),
+                Item::Scope { .. } => Some(Icon::LayoutGrid),
+                Item::Web(_) => Some(Icon::Search),
+                Item::Quick(_) => Some(Icon::Link),
+                Item::Command(d) => Some(if matches!(d.command, Command::Window(_)) { Icon::AppWindow } else { Icon::Power }),
+                Item::Snippet(_) => Some(Icon::TextQuote),
                 Item::Own(o) => Some(match o {
-                    Own::Settings => "gearshape",
-                    Own::Clipboard => "doc.on.clipboard",
-                    Own::Equaliser => "slider.vertical.3",
-                    Own::Journal => "book",
-                    Own::Year => "calendar",
+                    Own::Settings => Icon::Settings,
+                    Own::Clipboard => Icon::Clipboard,
+                    Own::Equaliser => Icon::SlidersVertical,
+                    Own::Journal => Icon::Book,
+                    Own::Year => Icon::Calendar,
                 }),
                 _ => None,
             };
@@ -1005,7 +1087,7 @@ impl Launcher {
                     (Some(self.icon_for(&p)), false)
                 }
                 Item::File(p) => (Some(self.icon_for(&p.to_string_lossy())), false),
-                _ => (symbol.and_then(ui::symbol), true),
+                _ => (icon.map(|i| ui::icon(i, 20.0)), true),
             };
             let quiet = matches!(item, Item::Empty | Item::Searching);
             let row = &self.rows[slot];
@@ -1016,34 +1098,57 @@ impl Launcher {
             row.icon.setContentTintColor(if template { Some(&*tint) } else { None });
             row.title.setTextColor(Some(&ui::rgb(if quiet { TERTIARY } else { TEXT })));
             let answer = matches!(item, Item::Answer(_));
+            // Titles medium, their kind or folder regular in the secondary grey: the name leads, by weight and colour.
             let font = if answer {
                 crate::font::sans(24.0, unsafe { objc2_app_kit::NSFontWeightSemibold })
-            } else {
+            } else if quiet {
                 crate::font::regular(16.0)
+            } else {
+                crate::font::sans(16.0, unsafe { objc2_app_kit::NSFontWeightMedium })
             };
             row.title.setFont(Some(&font));
             row.title.setStringValue(&NSString::from_str(&title));
             row.title.sizeToFit();
             // Files: names in one column, folders aligned in a second one.
             let is_file = matches!(item, Item::File(_));
-            let cap = if is_file { 420.0 } else { WIDTH - TEXT_X - EDGE - 70.0 };
+            // A name with a kind or folder after it stops at the shared column (320 pt); one alone may run to the end.
+            let cap = if !detail.is_empty() && !answer { 320.0 } else { WIDTH - TEXT_X - EDGE - HINT_W - 24.0 };
             let title_w = row.title.frame().size.width.min(cap);
             let (ty, th) = if answer { (y + 7.0, 30.0) } else { (y + 11.0, 22.0) };
             row.title.setFrame(NSRect::new(NSPoint::new(TEXT_X, ty), NSSize::new(title_w, th)));
             row.title.setLineBreakMode(if is_file { objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle } else { objc2_app_kit::NSLineBreakMode::ByTruncatingTail });
             let detail_x = if is_file { TEXT_X + 262.0 } else { TEXT_X + title_w + 12.0 };
             row.detail.setLineBreakMode(if is_file { objc2_app_kit::NSLineBreakMode::ByTruncatingHead } else { objc2_app_kit::NSLineBreakMode::ByTruncatingTail });
-            row.detail.setFrame(NSRect::new(NSPoint::new(detail_x, y + 13.0), NSSize::new((WIDTH - EDGE - 52.0 - detail_x).max(0.0), 18.0)));
+            row.detail.setFrame(NSRect::new(NSPoint::new(detail_x, y + 13.0), NSSize::new((WIDTH - EDGE - HINT_W - 8.0 - detail_x).max(0.0), 18.0)));
             row.detail.setStringValue(&NSString::from_str(&detail));
-            row.hint.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - 44.0, y + 13.0), NSSize::new(44.0, 18.0)));
-            if is_file {
+            row.hint.setFrame(NSRect::new(NSPoint::new(WIDTH - EDGE - HINT_W, y + 13.0), NSSize::new(HINT_W, 18.0)));
+            // Every row with a kind or folder joins one shared column after the names (Sol r8: they started at
+            // different x beside names of different lengths).
+            if !detail.is_empty() && !answer {
                 file_rows.push((slot, title_w, y));
             }
         }
         if let Some(col) = file_rows.iter().map(|r| r.1).reduce(f64::max) {
-            let detail_x = TEXT_X + col + 16.0;
+            let detail_x = TEXT_X + col.min(320.0) + 16.0;
             for (slot, _, y) in file_rows {
-                self.rows[slot].detail.setFrame(NSRect::new(NSPoint::new(detail_x, y + 13.0), NSSize::new((WIDTH - EDGE - 52.0 - detail_x).max(0.0), 18.0)));
+                self.rows[slot].detail.setFrame(NSRect::new(NSPoint::new(detail_x, y + 13.0), NSSize::new((WIDTH - EDGE - HINT_W - 8.0 - detail_x).max(0.0), 18.0)));
+            }
+        }
+        // The empty search's groups (most used apps, the scopes, Livae's own windows) part with a hairline from
+        // the card's edge, on the line between two rows.
+        let empty = self.field.stringValue().to_string().trim().is_empty() && self.scope == Scope::All;
+        let group = |i: usize| match self.items.get(i) {
+            Some(Item::App(_)) => 0,
+            Some(Item::Scope { .. }) => 1,
+            _ => 2,
+        };
+        let mut lines = (1..n).filter(|&slot| empty && group(self.first + slot) != group(self.first + slot - 1));
+        for (line, at) in &mut self.seps {
+            *at = lines.next();
+            line.setHidden(at.is_none());
+            if let Some(slot) = *at {
+                let y = card_h - INSET - slot as f64 * ROW_H;
+                line.setFrame(NSRect::new(NSPoint::new(0.0, y - 0.5), NSSize::new(WIDTH, 1.0)));
             }
         }
         self.paint_selection(false);

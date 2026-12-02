@@ -16,12 +16,12 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{class, define_class, msg_send, sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSColor,
-    NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSScreen, NSScreenSaverWindowLevel, NSTextAlignment,
+    NSEvent, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode, NSPanel, NSParagraphStyleAttributeName, NSResponder, NSScreen, NSScreenSaverWindowLevel, NSTextAlignment,
     NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
     NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -29,9 +29,8 @@ use objc2_foundation::{
 };
 
 use crate::config;
-use crate::glass::Glass;
 use crate::ui::{self, SECONDARY, TEXT};
-use objc2_quartz_core::CAGradientLayer;
+use objc2_quartz_core::{kCAGradientLayerConic, CABasicAnimation, CACurrentMediaTime, CAGradientLayer, CALayer, CAMediaTiming};
 
 const STRETCHLY_ID: &str = "net.hovancik.stretchly";
 /// The quote: 34 pt regular, line height 1.3, at most 720 pt wide; its block centred 45% down the screen.
@@ -89,10 +88,16 @@ thread_local! {
     static NOTICE: RefCell<Option<Notice>> = const { RefCell::new(None) };
 }
 
-/// The warning before a break: "Break in 10 s" and Delay, in a glass capsule at the top of the main screen.
+/// The warning before a break: "Break in 10 s" and Skip break, in a black capsule with a light edge at the top of the main
+/// screen. Glass vanished against a black desktop and a light capsule was rejected (Mateus, 03.11.2026). A steady white
+/// edge was rejected too: the white Aura runs round the rim like a loading ring and carries the capsule, over a
+/// barely-there hairline that only holds the shape between laps.
 struct Notice {
     panel: Retained<NSPanel>,
-    _glass: Glass,
+    /// The capsule, inset in the panel by `GLOW` so the Aura's glow has room.
+    cap: Retained<NSView>,
+    aura: Aura,
+    _surface: Retained<objc2_app_kit::NSBox>,
     label: Retained<NSTextField>,
     delay: Retained<NSButton>,
     /// The fill behind Delay, so it reads as a button.
@@ -118,6 +123,12 @@ define_class!(
     unsafe impl NSObjectProtocol for Target {}
 
     impl Target {
+        /// The list of running apps changed (key-value observing of NSWorkspace's `runningApplications`).
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe_value(&self, _path: Option<&NSString>, _object: Option<&AnyObject>, _change: Option<&AnyObject>, _context: *mut std::ffi::c_void) {
+            crate::apps::list_changed();
+        }
+
         #[unsafe(method(locked:))]
         fn locked(&self, _n: &NSNotification) {
             set_away(|a| a.locked = true);
@@ -151,7 +162,7 @@ define_class!(
         /// Delay, in the warning or during a break: the next break comes `delay_min` of work later (a running one ends).
         #[unsafe(method(delay:))]
         fn delay(&self, _s: Option<&AnyObject>) {
-            act(|s, r, _, _| s.delay(r));
+            act(|s, _, _, _| s.skip_break());
             hide_notice();
         }
 
@@ -262,6 +273,11 @@ pub fn install(mtm: MainThreadMarker) {
 }
 
 fn observe(target: &Target) {
+    // macOS tells when an app starts or quits, so "is Stretchly running" needs no look through all of them on a timer.
+    let _: () = unsafe {
+        msg_send![&*NSWorkspace::sharedWorkspace(), addObserver: target, forKeyPath: ns_string!("runningApplications"), options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()]
+    };
+    crate::apps::watch_list();
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
     let workspace = unsafe {
         [
@@ -281,16 +297,16 @@ fn observe(target: &Target) {
     }
 }
 
-fn idle_seconds() -> f64 {
+pub fn idle_seconds() -> f64 {
     // kCGAnyInputEventType is ~0.
     CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::HIDSystemState, CGEventType(u32::MAX))
 }
 
 fn stretchly_running() -> bool {
-    NSWorkspace::sharedWorkspace().runningApplications().iter().any(|app| {
-        app.bundleIdentifier().is_some_and(|id| id.to_string() == STRETCHLY_ID)
-            || app.localizedName().is_some_and(|n| n.to_string().starts_with("Stretchly"))
-    })
+    thread_local! {
+        static RUNNING: RefCell<crate::apps::Running> = RefCell::new(Default::default());
+    }
+    RUNNING.with(|r| crate::apps::any_running(r, |_, id, name| id == Some(STRETCHLY_ID) || name.is_some_and(|n| n.starts_with("Stretchly"))))
 }
 
 /// Stretchly's macOS check: Focus is on while its menu-bar item shows. Runs `defaults` on a helper thread.
@@ -307,6 +323,25 @@ fn check_focus() {
         FOCUS.store(on, Ordering::SeqCst);
         FOCUS_BUSY.store(false, Ordering::SeqCst);
     });
+}
+
+/// Not a moment to put anything on screen: Focus is on, or the app in front runs full screen (a film, a
+/// presentation). Focus is read again at most every five seconds, by the same helper the breaks use.
+pub fn quiet(mtm: MainThreadMarker) -> bool {
+    use objc2_app_kit::{NSApplication, NSApplicationPresentationOptions};
+    use std::sync::atomic::AtomicU64;
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    // A test copy shows its windows whatever the owner is doing, so they can be checked.
+    if crate::app::test_mode() {
+        return false;
+    }
+    let now = breaks::clock().0 as u64;
+    if now.saturating_sub(CHECKED.load(Ordering::SeqCst)) >= 5 {
+        CHECKED.store(now, Ordering::SeqCst);
+        check_focus();
+    }
+    let full_screen = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions().contains(NSApplicationPresentationOptions::FullScreen);
+    full_screen || FOCUS.load(Ordering::SeqCst)
 }
 
 fn tick() {
@@ -366,7 +401,7 @@ fn act(f: impl FnOnce(&mut Scheduler, &Rules, f64, NaiveDateTime) -> Action) {
 
 fn apply(action: Action) {
     match action {
-        Action::None => {}
+        Action::None => return,
         Action::Notice { seconds, long } => notice(seconds, long),
         Action::Start(b) => {
             hide_notice();
@@ -374,6 +409,8 @@ fn apply(action: Action) {
         }
         Action::End => hide(),
     }
+    // The mark's dot says a break is due while the warning counts down.
+    crate::app::refresh_mark();
 }
 
 pub fn pause_for(minutes: u32) {
@@ -402,8 +439,26 @@ pub fn start_now() {
 }
 
 /// `--break mini|long`: a break at once, of that kind.
+/// `--notice [long]` in a test copy: the warning counting down from 10 s, without the break after it.
+pub fn show_test_notice(long: bool) {
+    for i in 0..10u32 {
+        let _ = dispatch2::DispatchQueue::main().after(dispatch2::DispatchTime::NOW.time(i as i64 * 1_000_000_000), move || notice(10 - i, long));
+    }
+}
+
 pub fn show_test_break(long: bool) {
     act(|s, r, now, _| s.start_now(r, now, Some(long)));
+}
+
+/// A break is due: its warning is counting down (the menu-bar mark and menu say so).
+pub fn due() -> bool {
+    let r = rules();
+    STATE.with(|c| c.try_borrow().ok().and_then(|st| st.as_ref().map(|st| st.scheduler.due(&r)))).unwrap_or(false)
+}
+
+/// A break is on screen.
+pub fn on_screen() -> bool {
+    STATE.with(|c| c.try_borrow().ok().and_then(|st| st.as_ref().map(|st| !st.screens.is_empty()))).unwrap_or(false)
 }
 
 /// "Next break in 12 min", "Paused until 06:00", "Stretchly is running", …
@@ -428,21 +483,171 @@ fn build_notice(mtm: MainThreadMarker) -> Option<Notice> {
     );
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.setHasShadow(false);
+    panel.setHasShadow(true);
     panel.setLevel(objc2_app_kit::NSStatusWindowLevel);
     panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
     unsafe { panel.setReleasedWhenClosed(false) };
-    panel.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
-    let glass = Glass::new(mtm, NOTICE_H / 2.0, 1.0);
-    let label = ui::label(mtm, text::LABEL.size, TEXT);
-    label.setFont(Some(&crate::font::sans(text::LABEL.size, unsafe { NSFontWeightMedium })));
-    let delay = quiet_button(mtm, &format!("Delay {} min", config::get().breaks.delay_min.max(1)), sel!(delay:), &target);
+    // Opaque true black (no desktop showing through) inside a barely-there hairline; the Aura does the lighting.
+    let surface = ui::band(mtm, NOTICE_H / 2.0);
+    surface.setFillColor(&ui::rgb(INK));
+    surface.setBorderWidth(EDGE_W);
+    surface.setBorderColor(&ui::white(EDGE_ALPHA));
+    surface.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    let label = ui::label(mtm, text::BODY.size, TEXT);
+    label.setFont(Some(&crate::font::sans(text::BODY.size, unsafe { NSFontWeightSemibold })));
+    let delay = quiet_button(mtm, "Skip break", sel!(delay:), &target);
+    // Delay, the one action: a light pill with black text, the brightest thing in the capsule.
     let pill = ui::band(mtm, PILL_H / 2.0);
-    glass.content.addSubview(&label);
-    glass.content.addSubview(&pill);
-    glass.content.addSubview(&delay);
-    panel.setContentView(Some(&glass.root));
-    Some(Notice { panel, _glass: glass, label, delay, pill, ticket: 0 })
+    pill.setFillColor(&ui::rgb(TEXT));
+    let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0 + 2.0 * GLOW, NOTICE_H + 2.0 * GLOW)));
+    let cap = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(GLOW, GLOW), NSSize::new(320.0, NOTICE_H)));
+    cap.setClipsToBounds(false);
+    root.setClipsToBounds(false);
+    // A test copy draws on black, so a snapshot (which flattens clear pixels to white) shows the glow as on a dark desktop.
+    if crate::app::offscreen() {
+        panel.setBackgroundColor(Some(&NSColor::blackColor()));
+    }
+    surface.setFrame(cap.bounds());
+    let aura = Aura::new(mtm);
+    cap.addSubview(&surface);
+    cap.addSubview(&aura.view);
+    cap.addSubview(&label);
+    cap.addSubview(&pill);
+    cap.addSubview(&delay);
+    root.addSubview(&cap);
+    panel.setContentView(Some(&root));
+    Some(Notice { panel, cap, aura, _surface: surface, label, delay, pill, ticket: 0 })
+}
+
+/// Room round the capsule for the Aura's glow.
+const GLOW: f64 = 16.0;
+/// One lap of the Aura at 10 s; it speeds up to 1.76 s a lap at 1 s.
+const TURN: f64 = 3.2;
+
+/// The white Aura (Mateus chose white, 03.11.2026): a short arc of light runs round the capsule's edge, brighter and
+/// faster as the break nears. A conic sweep turns inside a mask that keeps only the edge; its glow sits on the
+/// host. Under reduced motion the Aura stays away and the edge alone carries the capsule.
+struct Aura {
+    view: Retained<NSView>,
+    host: Retained<CALayer>,
+    rim: Retained<CALayer>,
+    ring: Retained<CALayer>,
+    sweep: Retained<CAGradientLayer>,
+}
+
+impl Aura {
+    fn new(mtm: MainThreadMarker) -> Aura {
+        let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+        view.setWantsLayer(true);
+        // The glow spreads past the capsule: nothing between it and the panel may clip.
+        view.setClipsToBounds(false);
+        let host = CALayer::new();
+        host.setMasksToBounds(false);
+        host.setShadowColor(Some(&NSColor::whiteColor().CGColor()));
+        host.setShadowOpacity(1.0);
+        host.setShadowRadius(8.0);
+        host.setShadowOffset(CGSize::new(0.0, 0.0));
+        let rim = CALayer::new();
+        let ring = CALayer::new();
+        ring.setBorderWidth(AURA_W);
+        ring.setBorderColor(Some(&NSColor::blackColor().CGColor()));
+        unsafe { rim.setMask(Some(&ring)) };
+        let sweep = CAGradientLayer::new();
+        sweep.setType(unsafe { kCAGradientLayerConic });
+        sweep.setStartPoint(CGPoint::new(0.5, 0.5));
+        sweep.setEndPoint(CGPoint::new(0.5, 1.0));
+        sweep.setLocations(Some(&NSArray::from_retained_slice(&[0.0, 0.18, 0.30, 0.38, 0.52, 1.0].map(NSNumber::numberWithDouble))));
+        rim.addSublayer(&sweep);
+        host.addSublayer(&rim);
+        if let Some(layer) = view.layer() {
+            layer.addSublayer(&host);
+        }
+        let aura = Aura { view, host, rim, ring, sweep };
+        aura.light(0.55);
+        aura
+    }
+
+    /// The arc: clear, a lead-in at `lead` alpha, full white at its head, clear again (the approved preview's stops).
+    fn light(&self, lead: f64) {
+        let stops = [0.0, 0.0, lead, 1.0, 0.0, 0.0].map(|a| NSColor::colorWithWhite_alpha(1.0, a).CGColor());
+        let as_object = |c: &CGColor| -> &AnyObject { unsafe { &*(c as *const CGColor as *const AnyObject) } };
+        let colors: Vec<&AnyObject> = stops.iter().map(|c| as_object(c)).collect();
+        unsafe { self.sweep.setColors(Some(&NSArray::from_slice(&colors))) };
+    }
+
+    /// Fit the capsule (`w` by `h`) and step to `seconds` left; `fresh` starts the run from the top.
+    fn tick(&self, w: f64, h: f64, seconds: u32, fresh: bool) {
+        let reduce = crate::motion::reduce();
+        self.view.setHidden(reduce);
+        if reduce {
+            return;
+        }
+        self.view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)));
+        let d = (w * w + h * h).sqrt();
+        crate::motion::now(|| {
+            let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
+            self.host.setFrame(bounds);
+            self.rim.setFrame(bounds);
+            self.ring.setFrame(bounds);
+            self.ring.setCornerRadius(h / 2.0);
+            // A square as wide as the capsule's diagonal, so the turning sweep always covers the edge.
+            self.sweep.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(d, d)));
+            self.sweep.setPosition(CGPoint::new(w / 2.0, h / 2.0));
+        });
+        let left = f64::from(seconds.clamp(1, 10));
+        if fresh {
+            self.sweep.removeAllAnimations();
+            self.sweep.setSpeed(1.0);
+            self.sweep.setTimeOffset(0.0);
+            self.sweep.setBeginTime(0.0);
+            let turn = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.rotation.z")));
+            unsafe {
+                turn.setFromValue(Some(&NSNumber::new_f64(0.0)));
+                // Clockwise on screen, as in the approved preview.
+                turn.setToValue(Some(&NSNumber::new_f64(-std::f64::consts::TAU)));
+            }
+            turn.setDuration(TURN);
+            turn.setRepeatCount(f32::INFINITY);
+            turn.setRemovedOnCompletion(false);
+            self.sweep.addAnimation_forKey(&turn, Some(ns_string!("livae.aura")));
+        }
+        // A new speed from where the arc is now: the lap shortens 0.16 s each second, no jump.
+        let local = self.sweep.convertTime_fromLayer(CACurrentMediaTime(), None);
+        self.sweep.setTimeOffset(local);
+        self.sweep.setBeginTime(CACurrentMediaTime());
+        self.sweep.setSpeed((TURN / (TURN - (10.0 - left) * 0.16)) as f32);
+        // Brighter as it nears: the lead-in grows from 0.55 at 10 s to full white at 1 s (eased by the implicit fade).
+        self.light(0.55 + 0.45 * (10.0 - left) / 9.0);
+    }
+}
+
+/// True black: the warning's surface, and Delay's text on its light pill.
+const INK: [u8; 3] = [0, 0, 0];
+/// The capsule's edge: a faint hairline under the Aura, never a steady white border (Mateus, 03.11.2026).
+const EDGE_W: f64 = 1.5;
+const EDGE_ALPHA: f64 = 0.08;
+/// The Aura's line, a little wider than the hairline so its light radiates.
+const AURA_W: f64 = 2.0;
+
+thread_local! {
+    /// When the last chime played, so a break that follows its warning does not chime twice.
+    static CHIMED: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// The break chime (macOS "Glass"): with the warning, or with a break that comes without one. Never from a test copy.
+fn chime() {
+    if !config::get().breaks.sound {
+        return;
+    }
+    if crate::app::offscreen() {
+        eprintln!("livae: break chime (silent in a test copy)");
+        CHIMED.with(|c| c.set(unix_now()));
+        return;
+    }
+    CHIMED.with(|c| c.set(unix_now()));
+    if let Some(sound) = objc2_app_kit::NSSound::soundNamed(ns_string!("Glass")) {
+        sound.play();
+    }
 }
 
 /// The countdown second `seconds` before a break: the capsule appears (popping in the first time) and counts down;
@@ -457,8 +662,8 @@ fn notice(seconds: u32, long: bool) {
         let n = slot.as_mut()?;
         n.label.setStringValue(&NSString::from_str(&format!("{} in {seconds} s", if long { "Long break" } else { "Break" })));
         n.label.sizeToFit();
-        n.delay.setTitle(&NSString::from_str(&format!("Delay {} min", config::get().breaks.delay_min.max(1))));
-        n.delay.setAttributedTitle(&styled(&n.delay.title().to_string(), &crate::font::sans(text::LABEL.size, unsafe { NSFontWeightMedium }), SECONDARY, text::LABEL.leading));
+        n.delay.setTitle(ns_string!("Skip break"));
+        n.delay.setAttributedTitle(&styled(&n.delay.title().to_string(), &crate::font::sans(text::LABEL.size, unsafe { NSFontWeightSemibold }), INK, text::LABEL.leading));
         n.delay.sizeToFit();
         // The label fits its widest count ("in 10 s"), so the button stays put as the seconds tick down.
         let (pad, gap) = (tokens::space::S6, tokens::space::S4);
@@ -467,20 +672,28 @@ fn notice(seconds: u32, long: bool) {
         let pill_w = bw + 2.0 * tokens::space::S4;
         let w = pad + label_w + gap + pill_w + PILL_INSET;
         let pill_x = w - PILL_INSET - pill_w;
-        n.label.setFrame(NSRect::new(NSPoint::new(pad, (NOTICE_H - 18.0) / 2.0), NSSize::new(label_w, 18.0)));
         n.pill.setFrame(NSRect::new(NSPoint::new(pill_x, (NOTICE_H - PILL_H) / 2.0), NSSize::new(pill_w, PILL_H)));
         n.delay.setFrame(NSRect::new(NSPoint::new(pill_x, (NOTICE_H - bh) / 2.0), NSSize::new(pill_w, bh)));
+        // One line of two sizes: the title sits on Delay's baseline (centring each box left it 1 pt off).
+        let lh = n.label.frame().size.height;
+        let baseline = n.delay.frame().origin.y + n.delay.baselineOffsetFromBottom();
+        n.label.setFrame(NSRect::new(NSPoint::new(pad, (baseline - n.label.baselineOffsetFromBottom()).round()), NSSize::new(label_w, lh)));
         let origin = if crate::app::offscreen() {
             NSPoint::new(ui::OFFSCREEN, ui::OFFSCREEN)
         } else {
             let f = NSScreen::mainScreen(mtm).map(|s| s.visibleFrame()).unwrap_or(NSRect::ZERO);
-            NSPoint::new(f.origin.x + (f.size.width - w) / 2.0, f.origin.y + f.size.height - tokens::space::S4 - NOTICE_H)
+            NSPoint::new(f.origin.x + (f.size.width - w) / 2.0 - GLOW, f.origin.y + f.size.height - tokens::space::S4 - NOTICE_H - GLOW)
         };
         let shown = crate::motion::shown(&n.panel);
-        n.panel.setFrame_display(NSRect::new(origin, NSSize::new(w, NOTICE_H)), true);
+        n.panel.setFrame_display(NSRect::new(origin, NSSize::new(w + 2.0 * GLOW, NOTICE_H + 2.0 * GLOW)), true);
+        n.cap.setFrame(NSRect::new(NSPoint::new(GLOW, GLOW), NSSize::new(w, NOTICE_H)));
+        n._surface.setFrame(n.cap.bounds());
+        n.aura.tick(w, NOTICE_H, seconds, !shown);
         if !shown {
             n.panel.orderFrontRegardless();
+            ui::test_backdrop(&n.panel);
             crate::motion::show(&n.panel, crate::motion::Kind::Bloom);
+            chime();
         }
         n.ticket += 1;
         Some(n.ticket)
@@ -575,7 +788,7 @@ fn bar(mtm: MainThreadMarker, frame: NSRect, color: &NSColor) -> Retained<NSView
     view
 }
 
-fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, skip: bool, postpone: Option<u32>, target: &Target) -> Screen {
+fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, postpone: Option<u32>, target: &Target) -> Screen {
     let (w, h) = (frame.size.width, frame.size.height);
     let panel = BreakPanel::new(mtm, frame);
     // The desktop, strongly blurred (the system's dark HUD blur, as Stretchly's break had); the shade dims it.
@@ -612,13 +825,13 @@ fn build(mtm: MainThreadMarker, frame: NSRect, b: &Break, quote: &Quote, skip: b
 
     // The time line; long breaks add minutes and seconds under it, then the controls. When controls show,
     // the stack rises so they keep a margin above the bottom edge.
-    // Delay is always there, strict breaks too: the way out when a break lands at the worst moment.
-    let delay = quiet_button(mtm, &format!("Delay {} min", config::get().breaks.delay_min.max(1)), sel!(delay:), target);
+    // "Skip break" is always there, strict breaks too: the way out when a break lands at the worst moment. It replaces
+    // Delay and the counted Skip (one control, 03.11.2026).
+    let delay = quiet_button(mtm, "Skip break", sel!(delay:), target);
     let buttons: Vec<Retained<NSButton>> = postpone
         .map(|m| quiet_button(mtm, &format!("Postpone {m} min"), sel!(postpone:), target))
         .into_iter()
         .chain([delay])
-        .chain(skip.then(|| quiet_button(mtm, "Skip", sel!(skip:), target)))
         .collect();
     let row_h = text::LABEL.leading;
     let below = if b.long { TIME_GAP + row_h } else { 0.0 } + if buttons.is_empty() { 0.0 } else { CONTROL_GAP + row_h };
@@ -675,13 +888,16 @@ fn start_progress() -> Retained<NSTimer> {
 fn show(b: Break) {
     let mtm = MainThreadMarker::new().unwrap();
     close_now();
+    // A break its warning already announced stays quiet; one without a warning (none set, or a test) chimes now.
+    if unix_now() - CHIMED.with(Cell::get) > 30.0 {
+        chime();
+    }
     let quote = next_quote();
     let r = rules();
-    let (_, local) = breaks::clock();
-    let Some((skip, postpone, target)) = STATE.with(|c| {
+    let Some((postpone, target)) = STATE.with(|c| {
         c.borrow().as_ref().map(|st| {
             let postpone = st.scheduler.can_postpone(&r).then(|| (r.long_postpone / 60.0).round() as u32);
-            (st.scheduler.can_skip(local), postpone, st._target.clone())
+            (postpone, st._target.clone())
         })
     }) else {
         return;
@@ -693,13 +909,14 @@ fn show(b: Break) {
     } else {
         NSScreen::screens(mtm).iter().map(|s| s.frame()).collect()
     };
-    let screens: Vec<Screen> = frames.iter().map(|&f| build(mtm, f, &b, &quote, skip, postpone, &target)).collect();
+    let screens: Vec<Screen> = frames.iter().map(|&f| build(mtm, f, &b, &quote, postpone, &target)).collect();
     for (s, frame) in screens.iter().zip(&frames) {
         s.panel.setAlphaValue(0.0);
         // The main screen's break takes the keyboard (Esc, and typing pauses with the break); an offscreen
         // test copy never does.
         if crate::app::offscreen() || Some(*frame) == main {
             ui::present(&s.panel);
+            ui::test_backdrop(&s.panel);
         } else {
             s.panel.orderFrontRegardless();
         }

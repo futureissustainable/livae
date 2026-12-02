@@ -5,6 +5,77 @@ use std::path::{Path, PathBuf};
 
 use crate::config::support_dir;
 
+/// How often the list of running apps has changed since `watch_list` (macOS says so, see `breaks::observe`).
+static LIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The list of running apps is being watched from now on.
+pub fn watch_list() {
+    WATCHED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// An app started or quit.
+pub fn list_changed() {
+    LIST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if std::env::var_os("LIVAE_DEBUG").is_some() {
+        eprintln!("running apps changed");
+    }
+}
+
+/// What `any_running` found last, and for which state of the list.
+#[derive(Default)]
+pub struct Running {
+    /// Each app by its process number: its answer, and whether it was asked twice (then the answer stays).
+    seen: HashMap<i32, (bool, bool)>,
+    /// The list's change count the answer is good for; None: look again.
+    at: Option<u64>,
+    any: bool,
+}
+
+/// True when a running app is one that `is` names, given its process number, bundle id and name. The apps are
+/// looked through again only after one started or quit; before, a breaks tick asked LaunchServices for the id and
+/// the name of every running app (two blocking round trips each) every 5 s. A new app is asked on two calls in a
+/// row (an app may name itself a moment after it starts), then not again while it runs; one with no name yet is
+/// asked until it has one.
+pub fn any_running(running: &std::cell::RefCell<Running>, is: impl Fn(i32, Option<&str>, Option<&str>) -> bool) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut running = running.borrow_mut();
+    let list = LIST.load(Ordering::SeqCst);
+    if WATCHED.load(Ordering::SeqCst) && running.at == Some(list) {
+        return running.any;
+    }
+    let mut now = HashMap::with_capacity(running.seen.len());
+    let (mut any, mut settled, mut listed, mut asked) = (false, true, 0, 0);
+    for app in objc2_app_kit::NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        let pid = app.processIdentifier();
+        listed += 1;
+        let hit = match running.seen.get(&pid) {
+            Some(&(hit, true)) => {
+                now.insert(pid, (hit, true));
+                hit
+            }
+            before => {
+                asked += 1;
+                let (id, name) = (app.bundleIdentifier().map(|s| s.to_string()), app.localizedName().map(|s| s.to_string()));
+                let hit = is(pid, id.as_deref(), name.as_deref());
+                // The second look settles it, once it has a name (a process outside a bundle never has an id).
+                let twice = before.is_some() && name.is_some();
+                settled &= twice;
+                if pid >= 0 {
+                    now.insert(pid, (hit, twice));
+                }
+                hit
+            }
+        };
+        any |= hit;
+    }
+    if std::env::var_os("LIVAE_DEBUG").is_some() {
+        eprintln!("running apps: {listed} listed, {asked} asked, found {any}");
+    }
+    *running = Running { seen: now, at: settled.then_some(list), any };
+    any
+}
+
 pub struct App {
     pub name: String,
     /// The app bundle (for a System Settings pane: System Settings itself, for its icon and Show in Finder).

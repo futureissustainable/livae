@@ -33,6 +33,8 @@ const RATE: f64 = 48000.0;
 const BAND_NAMES: [&str; 10] = ["32", "64", "128", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 /// The graph's dB scale: at least ±12, in steps of 6 so its halves are whole numbers.
 const SCALE_DB: f64 = 12.0;
+/// The state line under the title.
+const STATE_H: f64 = 44.0;
 
 struct Ui {
     window: Retained<NSWindow>,
@@ -45,7 +47,13 @@ struct Ui {
     boost: Retained<NSSlider>,
     boost_value: Retained<NSTextField>,
     filters: Retained<NSTextView>,
+    /// Inside the empty filters box: what goes there.
+    empty: Retained<NSTextField>,
     note: Retained<NSTextField>,
+    /// Under the title: whether the equaliser plays, and that edits are kept while it is off.
+    state: Retained<NSTextField>,
+    /// Beside the state line while it is off.
+    turn_on: Retained<NSButton>,
     _target: Retained<Target>,
     _observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -189,6 +197,15 @@ define_class!(
             filters_typed();
         }
 
+        /// Off in Settings: turn it on from here, where the curves are.
+        #[unsafe(method(turnOn:))]
+        fn turn_on(&self, _s: Option<&AnyObject>) {
+            edit(|e| e.draft.eq = true);
+            config::update(|s| s.sound.eq = true);
+            crate::settings::refresh();
+            changed();
+        }
+
         /// The chosen profile back to flat (nothing changed on that output).
         #[unsafe(method(resetProfile:))]
         fn reset_profile(&self, _s: Option<&AnyObject>) {
@@ -251,8 +268,10 @@ fn save_now() {
 fn paint() {
     let Some((sound, scope)) = draft() else { return };
     UI.with(|u| {
-        let Some(ui) = u.borrow().as_ref().map(|ui| (ui.values.clone(), ui.boost_value.clone(), ui.note.clone(), ui.graph.clone(), ui.scale.clone())) else { return };
-        let (values, boost_value, note, graph, scale) = ui;
+        let Some(ui) = u.borrow().as_ref().map(|ui| (ui.values.clone(), ui.boost_value.clone(), ui.note.clone(), ui.graph.clone(), ui.scale.clone(), ui.state.clone(), ui.empty.clone(), ui.turn_on.clone())) else { return };
+        let (values, boost_value, note, graph, scale, state, empty, turn_on) = ui;
+        state.setStringValue(&NSString::from_str(if sound.eq { "On: what you change here plays at once" } else { "Off: your changes are kept and play once it is on" }));
+        turn_on.setHidden(sound.eq);
         let own = sound.profiles.iter().find(|p| p.device == scope).cloned().unwrap_or_default();
         for (label, db) in values.iter().zip(own.bands) {
             label.setStringValue(&NSString::from_str(&signed(db)));
@@ -260,25 +279,34 @@ fn paint() {
         boost_value.setStringValue(&NSString::from_str(&format!("{} dB", signed(own.boost))));
         let (_, top) = curve(&sound, &scope);
         for (label, db) in scale.iter().zip([top / 2.0, 0.0, -top / 2.0]) {
-            label.setStringValue(&NSString::from_str(&if db == 0.0 { "0 dB".to_string() } else if db > 0.0 { format!("+{db:.0}") } else { format!("−{:.0}", -db) }));
+            label.setStringValue(&NSString::from_str(&if db == 0.0 { "0".to_string() } else if db > 0.0 { format!("+{db:.0}") } else { format!("−{:.0}", -db) }));
         }
         graph.setNeedsDisplay(true);
         let line = match livae_core::eq::parse(&own.filters) {
             Err(e) => e,
             Ok(p) => {
                 let peak = Design::of(&sound.chain(&scope)).map(|d| d.peak_db(RATE)).unwrap_or(0.0);
-                let filters = match p.filters.len() {
-                    0 => "No filters".to_string(),
-                    1 => "1 filter".to_string(),
-                    n => format!("{n} filters"),
-                };
-                let preamp = if p.preamp != 0.0 { format!(", preamp {} dB", signed(p.preamp)) } else { String::new() };
-                let limit = if peak > 0.0 { ". The limiter keeps the peaks at 0 dB." } else { "" };
-                let status = if sound.eq { String::new() } else { " The equaliser is off in Settings.".into() };
-                format!("{filters}{preamp}{limit}{status}")
+                let mut parts = Vec::new();
+                match p.filters.len() {
+                    0 => {}
+                    1 => parts.push("1 filter".to_string()),
+                    n => parts.push(format!("{n} filters")),
+                }
+                if p.preamp != 0.0 {
+                    parts.push(format!("preamp {} dB", signed(p.preamp)));
+                }
+                let mut line = parts.join(", ");
+                if peak > 0.0 {
+                    if !line.is_empty() {
+                        line.push_str(". ");
+                    }
+                    line.push_str("The limiter keeps the peaks at 0 dB.");
+                }
+                line
             }
         };
         note.setStringValue(&NSString::from_str(&line));
+        empty.setHidden(!own.filters.trim().is_empty());
     });
 }
 
@@ -393,7 +421,7 @@ fn build(mtm: MainThreadMarker) {
     let target: Retained<Target> = unsafe { msg_send![super(this), init] };
     let tgt = Some(&*target as &AnyObject);
     let bands_h = 16.0 + 6.0 + SLIDER_H + 6.0 + 16.0;
-    let h = TITLEBAR + 28.0 + 20.0 + GRAPH_H + 28.0 + bands_h + 20.0 + 32.0 + 20.0 + 28.0 + 8.0 + FILTERS_H + 8.0 + 36.0 + PAD;
+    let h = TITLEBAR + 28.0 + STATE_H + 20.0 + GRAPH_H + 28.0 + bands_h + 20.0 + 32.0 + 20.0 + 28.0 + 8.0 + FILTERS_H + 8.0 + 36.0 + PAD;
     let window = ui::titled_window(mtm, NSSize::new(W, h));
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("Livae Equaliser"));
@@ -420,7 +448,16 @@ fn build(mtm: MainThreadMarker) {
         device.setTarget(tgt);
         device.setAction(Some(sel!(deviceChanged:)));
     }
-    place(&device, W - PAD - 260.0, y - 2.0, 260.0, 28.0);
+    device.setControlSize(objc2_app_kit::NSControlSize::Large);
+    ui::make_field(&device);
+    place(&device, W - PAD - 260.0, y - 3.0, 260.0, 32.0);
+    // The state line: its own 32 pt row, 8 pt under the output menu, Turn On (the primary action while it is off) at its end.
+    y -= STATE_H;
+    let state = text(mtm, "", 14.0, SECONDARY);
+    place(&state, PAD, y + 7.0, W - 2.0 * PAD - 112.0, 18.0);
+    let turn_on = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Turn On"), tgt, Some(sel!(turnOn:)), mtm) };
+    ui::make_primary(&turn_on, livae_core::tokens::radius::CONTROL);
+    place(&turn_on, W - PAD - 100.0, y, 100.0, 32.0);
 
     // The curve, with its scale on the left and 100 Hz, 1 kHz, 10 kHz below.
     y -= 20.0 + GRAPH_H;
@@ -431,37 +468,53 @@ fn build(mtm: MainThreadMarker) {
     // Beside the grid lines the graph draws: half the scale up, 0 dB, half down.
     let half = (GRAPH_H / 2.0 - 6.0) / 2.0;
     let scale = [half, 0.0, -half].map(|dy| {
-        let t = text(mtm, "", 12.0, TERTIARY);
-        t.setFont(Some(&crate::font::digits(12.0, unsafe { NSFontWeightRegular })));
+        let t = text(mtm, "", 12.0, TEXT);
+        t.setFont(Some(&crate::font::digits(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
         t.setAlignment(NSTextAlignment::Right);
         place(&t, PAD - 8.0, y + GRAPH_H / 2.0 + dy - 8.0, 44.0, 16.0);
         t
     });
+    // One notation for every frequency (32 … 1k … 16k) and each group's unit once, in the left column the scale uses.
+    let unit = |name: &str, y: f64| {
+        let t = text(mtm, name, 12.0, TEXT);
+        t.setFont(Some(&crate::font::sans(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
+        t.setAlignment(NSTextAlignment::Right);
+        place(&t, PAD - 8.0, y, 44.0, 16.0);
+    };
+    unit("dB", y + GRAPH_H - 8.0);
+    unit("Hz", y - 18.0);
     for (f, name) in [(100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] {
-        let t = text(mtm, name, 12.0, TERTIARY);
-        t.setFont(Some(&crate::font::digits(12.0, unsafe { NSFontWeightRegular })));
+        let t = text(mtm, name, 12.0, TEXT);
+        t.setFont(Some(&crate::font::digits(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
         let x = gx + (f / 20.0f64).log10() / 3.0 * gw;
         place(&t, x + 4.0, y - 18.0, 40.0, 16.0);
     }
 
     // The 10-band EQ: the value above each slider, the band below.
     y -= 28.0 + bands_h;
-    let step = (W - 2.0 * PAD) / 10.0;
+    let step = (W - PAD - gx) / 10.0;
+    unit("dB", y + bands_h - 16.0);
+    unit("Hz", y);
     let mut bands = Vec::new();
     let mut values = Vec::new();
     for (i, name) in BAND_NAMES.iter().enumerate() {
-        let cx = PAD + step * (i as f64 + 0.5);
-        let value = text(mtm, "0", 12.0, SECONDARY);
-        value.setFont(Some(&crate::font::digits(12.0, unsafe { NSFontWeightRegular })));
+        let cx = gx + step * (i as f64 + 0.5);
+        let value = text(mtm, "0", 12.0, TEXT);
+        value.setFont(Some(&crate::font::digits(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
         value.setAlignment(NSTextAlignment::Center);
         place(&value, cx - step / 2.0, y + bands_h - 16.0, step, 16.0);
         let slider = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(0.0, -BAND_RANGE, BAND_RANGE, tgt, Some(sel!(bandChanged:)), mtm) };
         slider.setVertical(true);
         slider.setContinuous(true);
         slider.setTag(i as isize);
-        place(&slider, cx - 12.0, y + 22.0, 24.0, SLIDER_H);
-        let label = text(mtm, name, 12.0, TERTIARY);
-        label.setFont(Some(&crate::font::digits(12.0, unsafe { NSFontWeightRegular })));
+        // A 32 pt wide target, and 0 dB marked on its track: a short line behind the middle (AppKit's own tick marks
+        // turn the round thumb into a bar).
+        let zero = ui::band(mtm, 0.75);
+        zero.setFillColor(&ui::white(0.35));
+        place(&zero, cx - 15.0, y + 22.0 + SLIDER_H / 2.0 - 0.75, 30.0, 1.5);
+        place(&slider, cx - 16.0, y + 22.0, 32.0, SLIDER_H);
+        let label = text(mtm, name, 12.0, TEXT);
+        label.setFont(Some(&crate::font::digits(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
         label.setAlignment(NSTextAlignment::Center);
         place(&label, cx - step / 2.0, y, step, 16.0);
         bands.push(slider);
@@ -486,17 +539,18 @@ fn build(mtm: MainThreadMarker) {
     let filters_label = text(mtm, "Filters", 16.0, TEXT);
     place(&filters_label, PAD, y + 3.0, 120.0, 22.0);
     let import = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Import…"), tgt, Some(sel!(importFilters:)), mtm) };
-    place(&import, W - PAD - 100.0, y, 100.0, 28.0);
+    ui::make_ordinary(&import);
+    place(&import, W - PAD - 100.0, y - 2.0, 100.0, 32.0);
     y -= 8.0 + FILTERS_H;
     // A faint field, so it reads as text one can edit.
+    // The fill, then the empty box's hint, then the text on top (clear), so a click on the hint still lands in the text.
+    let fill = ui::band(mtm, 8.0);
+    fill.setFillColor(&ui::white(0.05));
+    place(&fill, PAD, y, W - 2.0 * PAD, FILTERS_H);
+    let empty = text(mtm, "Paste filters from AutoEq or REW, or import a file", 16.0, TERTIARY);
+    place(&empty, PAD + 13.0, y + FILTERS_H - 8.0 - 24.0, W - 2.0 * PAD - 26.0, 22.0);
     let scroll: Retained<NSScrollView> = NSTextView::scrollableTextView(mtm);
-    scroll.setDrawsBackground(true);
-    scroll.setBackgroundColor(&ui::white(0.05));
-    scroll.setWantsLayer(true);
-    if let Some(layer) = scroll.layer() {
-        layer.setCornerRadius(8.0);
-        layer.setMasksToBounds(true);
-    }
+    scroll.setDrawsBackground(false);
     scroll.setFrame(NSRect::new(NSPoint::new(PAD, y), NSSize::new(W - 2.0 * PAD, FILTERS_H)));
     v.addSubview(&scroll);
     let filters: Retained<NSTextView> = scroll.documentView().and_then(|d| d.downcast::<NSTextView>().ok()).expect("a scrollable text view holds a text view");
@@ -520,10 +574,11 @@ fn build(mtm: MainThreadMarker) {
     note.setMaximumNumberOfLines(2);
     place(&note, PAD, y, W - 2.0 * PAD - 110.0, 36.0);
     let reset = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Reset"), tgt, Some(sel!(resetProfile:)), mtm) };
-    place(&reset, W - PAD - 100.0, y + 6.0, 100.0, 28.0);
+    ui::make_ordinary(&reset);
+    place(&reset, W - PAD - 100.0, y + 4.0, 100.0, 32.0);
 
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     UI.with(|u| {
-        *u.borrow_mut() = Some(Ui { window, glass, device, graph, scale, bands, values, boost, boost_value, filters, note, _target: target, _observer: observer })
+        *u.borrow_mut() = Some(Ui { window, glass, device, graph, scale, bands, values, boost, boost_value, filters, empty, note, state, turn_on, _target: target, _observer: observer })
     });
 }

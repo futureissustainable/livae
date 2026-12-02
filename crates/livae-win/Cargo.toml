@@ -14,6 +14,11 @@ livae-core.workspace = true
 global-hotkey.workspace = true
 windows-numerics = "0.3"
 windows-core = "0.62"
+# Liquid Glass for the panels (src/liquid.rs): one author and young, so pinned to a reviewed commit. If it ever
+# becomes a problem, vendor its two shaders under the same licence (MIT or Apache-2.0) with attribution.
+liquid-rust = { git = "https://github.com/al1h3n/liquid-rust", rev = "2073cd96c48458093ae3ea23e14e1162e84d5e80" }
+wgpu = { version = "30.0.1", default-features = false, features = ["vulkan", "dx12", "std"] }
+pollster = "1"
 windows = { version = "0.62", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
@@ -45,6 +50,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

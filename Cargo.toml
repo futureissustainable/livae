@@ -12,3 +12,9 @@ repository = "https://github.com/futureissustainable/livae"
 [workspace.dependencies]
 livae-core = { path = "crates/livae-core" }
 global-hotkey = "0.9"
+
+[profile.release]
+# The shipped binaries carry no symbol table (5.9 MB of the Windows exe).
+strip = true
+# Code the app never calls is dropped across crates and small calls are inlined (2.5 MB less in the Windows exe).
+lto = "thin"

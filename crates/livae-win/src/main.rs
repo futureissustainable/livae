@@ -14,6 +14,8 @@ mod config;
 #[cfg(windows)]
 mod expand;
 #[cfg(windows)]
+mod games;
+#[cfg(windows)]
 mod gate;
 #[cfg(windows)]
 mod glass;
@@ -24,7 +26,11 @@ mod journal;
 #[cfg(windows)]
 mod launcher;
 #[cfg(windows)]
+mod liquid;
+#[cfg(windows)]
 mod motion;
+#[cfg(windows)]
+mod pill;
 #[cfg(windows)]
 mod shell;
 #[cfg(windows)]
@@ -33,6 +39,8 @@ mod sound;
 mod system;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod update;
 #[cfg(windows)]
 mod winmgr;
 #[cfg(windows)]

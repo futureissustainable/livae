@@ -20,11 +20,12 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSObject, NS
 
 use crate::config;
 use crate::glass::Glass;
+use livae_core::icons::Icon;
 use livae_core::tokens;
 
 const W: f64 = 720.0;
 /// As tall as the fullest pane (General) and its bottom padding, no taller.
-const H: f64 = 400.0;
+const H: f64 = 452.0;
 const PAD: f64 = 24.0;
 const ROW: f64 = 44.0;
 /// A row with its help line under the label.
@@ -33,23 +34,25 @@ const ROW_HELP: f64 = 62.0;
 const GROUP: f64 = 24.0;
 /// Room for the window's traffic lights above the sidebar and the title.
 const TITLEBAR: f64 = 44.0;
-const SIDEBAR: f64 = 196.0;
+const SIDEBAR: f64 = 212.0;
 /// The content column: from after the sidebar to the window's edge, less the padding.
 const CX: f64 = SIDEBAR + PAD;
 const CW: f64 = W - CX - PAD;
 /// Every control ends on this edge; a second button sits one fixed button width further in. Every value control
 /// (a shortcut, a choice, a slider) has one width.
 const BUTTON_W: f64 = 104.0;
+/// Buttons and menus: compact desktop controls, 32 pt, at AppKit's large control size.
+const CONTROL_H: f64 = 32.0;
 const VALUE_W: f64 = 220.0;
-/// The panes: id, title, SF Symbol.
-const PANES: [(&str, &str, &str); 7] = [
-    ("general", "General", "gearshape"),
-    ("search", "Search", "magnifyingglass"),
-    ("clipboard", "Clipboard", "doc.on.clipboard"),
-    ("breaks", "Breaks", "cup.and.saucer"),
-    ("journal", "Journal", "book"),
-    ("sound", "Sound", "speaker.wave.2"),
-    ("expansion", "Text Expansion", "character.cursor.ibeam"),
+/// The panes: id, title, icon.
+const PANES: [(&str, &str, Icon); 7] = [
+    ("general", "General", Icon::Settings),
+    ("search", "Search", Icon::Search),
+    ("clipboard", "Clipboard", Icon::Clipboard),
+    ("breaks", "Breaks", Icon::Coffee),
+    ("journal", "Journal", Icon::Book),
+    ("sound", "Sound", Icon::Volume2),
+    ("expansion", "Text Expansion", Icon::TextCursorInput),
 ];
 const HISTORY: [usize; 4] = [100, 500, 1000, 5000];
 const RESULTS: [u32; 7] = [5, 6, 7, 8, 9, 10, 12];
@@ -68,8 +71,6 @@ struct Ui {
     glass: Glass,
     launcher: Retained<NSButton>,
     clipboard: Retained<NSButton>,
-    paste_status: Retained<NSTextField>,
-    allow: Retained<NSButton>,
     folders: Retained<NSTextField>,
     home_only: Retained<NSButton>,
     ignored: Retained<NSTextField>,
@@ -79,16 +80,25 @@ struct Ui {
     journal_status: Retained<NSTextField>,
     private_allow: Retained<NSButton>,
     login: Retained<NSSwitch>,
+    updates: Retained<NSSwitch>,
+    update: Retained<NSButton>,
+    update_status: Retained<NSTextField>,
     expansion: Retained<NSSwitch>,
+    /// What paste, text expansion and the equaliser need from macOS, each on its own row.
+    paste_access: Permission,
+    paste_status: Retained<NSTextField>,
+    expansion_access: Permission,
     expansion_status: Retained<NSTextField>,
+    eq_access: Permission,
+    eq_status: Retained<NSTextField>,
+    /// Under Output: the output in use now, and how it is chosen.
+    outputs_help: Retained<NSTextField>,
     outputs: Retained<NSPopUpButton>,
     inputs: Retained<NSPopUpButton>,
     eq: Retained<NSSwitch>,
-    eq_status: Retained<NSTextField>,
-    eq_allow: Retained<NSButton>,
-    /// Each pane's view and its sidebar row; the selection fill behind the chosen one.
+    /// Each pane's view and its sidebar row; the lit lane behind the chosen one.
     panes: Vec<(Retained<NSView>, Retained<SidebarRow>)>,
-    selection: Retained<NSView>,
+    selection: Retained<objc2_app_kit::NSImageView>,
     _target: Retained<Target>,
     _monitor: Option<Retained<AnyObject>>,
 }
@@ -103,7 +113,7 @@ thread_local! {
 }
 
 define_class!(
-    /// One pane in the sidebar: its symbol in a fixed column, its name on one left edge; a click shows the pane.
+    /// One pane in the sidebar: its icon in a fixed column, its name on one left edge; a click shows the pane.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LivaeSettingsSidebarRow"]
@@ -127,14 +137,15 @@ impl SidebarRow {
     fn new(mtm: MainThreadMarker, index: usize, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Cell::new(index));
         let row: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
-        let (_, title, symbol) = PANES[index];
+        let (_, title, glyph) = PANES[index];
         let icon = objc2_app_kit::NSImageView::new(mtm);
-        icon.setImage(crate::ui::symbol(symbol).as_deref());
+        icon.setImage(Some(&crate::ui::icon(glyph, 18.0)));
         icon.setContentTintColor(Some(&rgb(tokens::color::dark::TEXT)));
         icon.setFrame(NSRect::new(NSPoint::new(8.0, (frame.size.height - 20.0) / 2.0), NSSize::new(24.0, 20.0)));
         row.addSubview(&icon);
-        let label = text(mtm, title, 16.0, tokens::color::dark::TEXT);
-        label.setFrame(NSRect::new(NSPoint::new(40.0, (frame.size.height - 22.0) / 2.0), NSSize::new(frame.size.width - 48.0, 22.0)));
+        // The rows' own style (18 regular): a screen of four text styles, the sidebar set apart by place and icon.
+        let label = text(mtm, title, tokens::text::READING.size, tokens::color::dark::TEXT);
+        label.setFrame(NSRect::new(NSPoint::new(40.0, (frame.size.height - 24.0) / 2.0), NSSize::new(frame.size.width - 48.0, 24.0)));
         row.addSubview(&label);
         row.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityButtonRole }));
         row.setAccessibilityLabel(Some(&NSString::from_str(title)));
@@ -423,6 +434,24 @@ define_class!(
             crate::welcome::show();
         }
 
+        #[unsafe(method(updatesToggled:))]
+        fn updates_toggled(&self, sender: Option<&AnyObject>) {
+            if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
+                let on = sw.state() == NSControlStateValueOn;
+                config::update(|s| s.updates = on);
+            }
+        }
+
+        /// Check Now, or Update once a new version is out.
+        #[unsafe(method(updatePressed:))]
+        fn update_pressed(&self, _s: Option<&AnyObject>) {
+            if livae_core::update::available().is_some() {
+                crate::update::install();
+            } else {
+                livae_core::update::check_now();
+            }
+        }
+
         #[unsafe(method(loginToggled:))]
         fn login_toggled(&self, sender: Option<&AnyObject>) {
             if let Some(sw) = sender.and_then(|s| s.downcast_ref::<NSSwitch>()) {
@@ -446,6 +475,57 @@ fn text(mtm: MainThreadMarker, s: &str, size: f64, color: [u8; 3]) -> Retained<N
 }
 
 /// Shortcut text from a key event: "Hyper+V", "Cmd+Shift+L", … None when the key is not supported yet.
+/// Whether macOS lets a feature work, on its own row under the feature's switch (which keeps the preference):
+/// "Allowed"; or the amber mark, "Not allowed" and Allow… (the pane's primary action); or a note while it does
+/// not apply yet.
+struct Permission {
+    status: Retained<NSTextField>,
+    mark: Retained<objc2_app_kit::NSImageView>,
+    allow: Retained<NSButton>,
+    /// The row's vertical middle, in the pane's coordinates.
+    mid: f64,
+}
+
+enum Access<'a> {
+    Allowed,
+    Blocked,
+    Note(&'a str),
+}
+
+impl Permission {
+    fn new(p: &mut Pane, label: &str, allow: &NSButton) -> Permission {
+        let mid = H - p.top - ROW / 2.0;
+        p.row(label, &[(allow, BUTTON_W, CONTROL_H)], None);
+        let status = text(p.mtm, "", 14.0, tokens::color::dark::TEXT_SECONDARY);
+        p.view.addSubview(&status);
+        let mark = objc2_app_kit::NSImageView::new(p.mtm);
+        mark.setImage(Some(&crate::ui::icon_in(Icon::TriangleAlert, 16.0, tokens::color::status::WARNING)));
+        p.view.addSubview(&mark);
+        use objc2::Message;
+        Permission { status, mark, allow: allow.retain(), mid }
+    }
+
+    fn set(&self, access: Access) {
+        let (text, color, blocked) = match access {
+            Access::Allowed => ("Allowed", tokens::color::dark::TEXT_SECONDARY, false),
+            Access::Blocked => ("Not allowed", tokens::color::dark::TEXT, true),
+            Access::Note(t) => (t, tokens::color::dark::TEXT_SECONDARY, false),
+        };
+        self.status.setStringValue(&NSString::from_str(text));
+        self.status.setTextColor(Some(&rgb(color)));
+        self.allow.setHidden(!blocked);
+        self.mark.setHidden(!blocked);
+        crate::ui::make_primary(&self.allow, tokens::radius::CONTROL);
+        let w = {
+            use objc2_app_kit::NSAttributedStringNSStringDrawing;
+            self.status.attributedStringValue().size().width.ceil() + 4.0
+        };
+        let right = if blocked { CX + CW - BUTTON_W - 12.0 } else { CX + CW };
+        self.status.setFrame(NSRect::new(NSPoint::new(right - w, self.mid - 9.0), NSSize::new(w, 18.0)));
+        self.mark.setFrame(NSRect::new(NSPoint::new(right - w - 6.0 - 16.0, self.mid - 8.0), NSSize::new(16.0, 16.0)));
+    }
+}
+
 fn shortcut_from(event: &NSEvent) -> Option<String> {
     let f = event.modifierFlags();
     let (cmd, ctrl, opt, shift) = (
@@ -477,7 +557,7 @@ fn start_recording(which: Recording) {
     UI.with(|u| {
         if let Some(ui) = u.borrow().as_ref() {
             let b = if which == Recording::Launcher { &ui.launcher } else { &ui.clipboard };
-            b.setTitle(ns_string!("Press new shortcut…"));
+            crate::ui::set_title(&b, "Press new shortcut…", tokens::color::dark::TEXT);
             b.setToolTip(Some(ns_string!("Esc cancels")));
         }
     });
@@ -569,11 +649,11 @@ pub fn refresh() {
     let s = config::get();
     UI.with(|u| {
         let Some(ui) = u.borrow().as_ref().map(|ui| {
-            (ui.launcher.clone(), ui.clipboard.clone(), ui.paste_status.clone(), ui.allow.clone(), ui.folders.clone(), ui.login.clone(), ui.private_allow.clone(), ui.home_only.clone(), ui.ignored.clone(), ui.breaks_status.clone(), ui.journal_status.clone(), ui.ignore_reset.clone(), ui.history_count.clone())
+            (ui.launcher.clone(), ui.clipboard.clone(), ui.folders.clone(), ui.login.clone(), ui.private_allow.clone(), ui.home_only.clone(), ui.ignored.clone(), ui.breaks_status.clone(), ui.journal_status.clone(), ui.ignore_reset.clone(), ui.history_count.clone())
         }) else {
             return;
         };
-        let (launcher, clipboard, paste_status, allow, folders, login, private_allow, home_only, ignored, breaks_status, journal_status, ignore_reset, history_count) = ui;
+        let (launcher, clipboard, folders, login, private_allow, home_only, ignored, breaks_status, journal_status, ignore_reset, history_count) = ui;
         ignore_reset.setHidden(s.ignore_apps == config::Settings::default().ignore_apps);
         let (items, pinned) = crate::clipboard::counts();
         history_count.setStringValue(&NSString::from_str(&format!("{items} items, {pinned} pinned")));
@@ -604,23 +684,35 @@ pub fn refresh() {
         home_only.setHidden(s.file_search == ["~"]);
         let open = crate::access::folders_allowed();
         private_allow.setHidden(open);
-        launcher.setTitle(&NSString::from_str(&crate::ui::shortcut_label(&s.launcher)));
-        clipboard.setTitle(&NSString::from_str(&crate::ui::shortcut_label(&s.clipboard)));
+        crate::ui::set_title(&launcher, &crate::ui::shortcut_label(&s.launcher), tokens::color::dark::TEXT);
+        crate::ui::set_title(&clipboard, &crate::ui::shortcut_label(&s.clipboard), tokens::color::dark::TEXT);
         let trusted = crate::access::trusted();
         let status = if !s.paste {
             "Off: the item is copied, you press ⌘V"
         } else if trusted {
             "Choosing an item types it where you were writing"
         } else {
-            "Needs Accessibility permission to paste"
+            "Accessibility is required: until it is allowed, items are only copied"
         };
-        paste_status.setStringValue(&NSString::from_str(status));
-        allow.setHidden(trusted || !s.paste);
+        if let Some(ui) = u.borrow().as_ref() {
+            ui.paste_status.setStringValue(&NSString::from_str(status));
+            ui.paste_access.set(if trusted { Access::Allowed } else { Access::Blocked });
+        }
         let names: Vec<String> = s.file_search.iter().map(|f| if f == "~" { "Home folder".to_string() } else { f.clone() }).collect();
         let private = if open { ", with Desktop, Documents and Downloads" } else { ". Desktop, Documents and Downloads need your OK" };
         folders.setStringValue(&NSString::from_str(&format!("{}{private}", names.join(", "))));
         login.setState(if crate::access::open_at_login() { NSControlStateValueOn } else { NSControlStateValueOff });
-        if let Some((sw, status)) = u.borrow().as_ref().map(|ui| (ui.expansion.clone(), ui.expansion_status.clone())) {
+        if let Some(ui) = u.borrow().as_ref() {
+            ui.updates.setState(if s.updates { NSControlStateValueOn } else { NSControlStateValueOff });
+            ui.update_status.setStringValue(&NSString::from_str(&livae_core::update::status_line()));
+            let offered = livae_core::update::available().is_some();
+            ui.update.setEnabled(!livae_core::update::installing());
+            let title = if offered { "Update" } else { "Check Now" };
+            if ui.update.title().to_string() != title {
+                crate::ui::set_title(&ui.update, title, tokens::color::dark::TEXT);
+            }
+        }
+        if let Some(sw) = u.borrow().as_ref().map(|ui| ui.expansion.clone()) {
             sw.setState(if s.expansion { NSControlStateValueOn } else { NSControlStateValueOff });
             let first = s.snippets.first().map(|x| format!(", e.g. {}", x.trigger)).unwrap_or_default();
             let line = if !s.expansion {
@@ -628,20 +720,41 @@ pub fn refresh() {
             } else if crate::access::trusted() {
                 format!("On: {} snippets{first}", s.snippets.len())
             } else {
-                "Needs Accessibility permission".to_string()
+                "Accessibility is required: until it is allowed, triggers stay as typed".to_string()
             };
-            status.setStringValue(&NSString::from_str(&line));
+            if let Some(ui) = u.borrow().as_ref() {
+                ui.expansion_status.setStringValue(&NSString::from_str(&line));
+                ui.expansion_access.set(if crate::access::trusted() { Access::Allowed } else { Access::Blocked });
+            }
         }
-        if let Some((outputs, inputs, eq, eq_status, eq_allow)) = u.borrow().as_ref().map(|ui| (ui.outputs.clone(), ui.inputs.clone(), ui.eq.clone(), ui.eq_status.clone(), ui.eq_allow.clone())) {
+        if let Some((outputs, inputs, eq)) = u.borrow().as_ref().map(|ui| (ui.outputs.clone(), ui.inputs.clone(), ui.eq.clone())) {
             let devices = crate::sound::devices();
             let names = |out: bool| devices.iter().filter(|d| if out { d.output } else { d.input }).map(|d| d.name.clone()).collect::<Vec<_>>();
             let o = fill_choices(&outputs, &s.sound.outputs, &names(true));
+            // The output in use, by name, and the rule that picked it.
+            let now = crate::sound::default_device(true).and_then(|id| devices.iter().find(|d| d.id == id)).map(|d| d.name.clone());
+            let how = if s.sound.outputs.is_empty() { "macOS picks it" } else { "the first connected one in your list" };
+            let line = match now {
+                Some(n) => format!("Now {n}: {how}"),
+                None => format!("{}{}", how[..1].to_uppercase(), &how[1..]),
+            };
+            if let Some(ui) = u.borrow().as_ref() {
+                ui.outputs_help.setStringValue(&NSString::from_str(&line));
+            }
             let i = fill_choices(&inputs, &s.sound.inputs, &names(false));
             CHOICES.with(|c| *c.borrow_mut() = (o, i));
             eq.setState(if s.sound.eq { NSControlStateValueOn } else { NSControlStateValueOff });
             let status = crate::sound::status();
-            eq_status.setStringValue(&NSString::from_str(&status.text()));
-            eq_allow.setHidden(!matches!(status, crate::sound::Status::NeedsPermission | crate::sound::Status::NeedsMicrophone));
+            if let Some(ui) = u.borrow().as_ref() {
+                // The switch already says off: then the line says what it does.
+                let line = if status == crate::sound::Status::Off { "Plays every app through your curves".to_string() } else { status.text() };
+                ui.eq_status.setStringValue(&NSString::from_str(&line));
+                ui.eq_access.set(match status {
+                    crate::sound::Status::NeedsPermission | crate::sound::Status::NeedsMicrophone => Access::Blocked,
+                    crate::sound::Status::Running(_) | crate::sound::Status::Flat(_) => Access::Allowed,
+                    _ => Access::Note("macOS asks when the equaliser starts"),
+                });
+            }
         }
     });
 }
@@ -663,8 +776,14 @@ pub fn show_pane(pane: &str) {
         if let Some(ui) = u.borrow().as_ref() {
             for (i, (view, button)) in ui.panes.iter().enumerate() {
                 view.setHidden(i != chosen);
+                let f = button.frame();
                 if i == chosen {
-                    ui.selection.setFrame(button.frame());
+                    let lane = NSRect::new(NSPoint::new(0.0, f.origin.y), NSSize::new(f.origin.x + f.size.width, f.size.height));
+                    crate::ui::place_lane(&ui.selection, lane, false);
+                }
+                let color = crate::ui::rgb(if i == chosen { livae_core::paint::SELECTED } else { tokens::color::dark::TEXT });
+                for label in button.subviews().iter().filter_map(|v| v.downcast::<NSTextField>().ok()) {
+                    label.setTextColor(Some(&color));
                 }
             }
         }
@@ -731,9 +850,9 @@ impl Pane<'_> {
             self.place(c, right - w, self.top + (ROW - h) / 2.0, *w, *h);
             right -= w + 8.0;
         }
-        let l = text(self.mtm, label, 16.0, tokens::color::dark::TEXT);
+        let l = text(self.mtm, label, tokens::text::READING.size, tokens::color::dark::TEXT);
         l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        self.place(&l, CX, self.top + 11.0, right - CX - 8.0, 22.0);
+        self.place(&l, CX, self.top + 10.0, right - CX - 8.0, 24.0);
         match help {
             Some(h) => {
                 h.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -744,7 +863,10 @@ impl Pane<'_> {
         }
     }
 
+    /// The space between groups, with a hairline across it from the pane's edge (where the sidebar ends), fading right.
     fn group(&mut self) {
+        let line = crate::ui::hairline(self.mtm, &crate::ui::white(1.0));
+        self.place(&line, SIDEBAR, self.top + GROUP / 2.0 - 0.5, W - SIDEBAR, 1.0);
         self.top += GROUP;
     }
 }
@@ -767,14 +889,9 @@ fn build(mtm: MainThreadMarker) {
     window.setContentView(Some(&glass.root));
     let root: &NSView = &glass.content;
 
-    // The sidebar: one row per pane, its symbol and name; the chosen one sits on a quiet fill. Arrow keys and
-    // Cmd+1 to 7 move between panes too.
-    let selection = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-    selection.setWantsLayer(true);
-    if let Some(layer) = selection.layer() {
-        layer.setBackgroundColor(Some(&crate::ui::white(0.1).CGColor()));
-        layer.setCornerRadius(tokens::radius::CONTROL);
-    }
+    // The sidebar: one row per pane, its icon and name; the chosen one sits on the lit lane from the window's edge,
+    // its name white. Arrow keys and Cmd+1 to 7 move between panes too.
+    let selection = crate::ui::lane(mtm);
     root.addSubview(&selection);
     let mut buttons = Vec::new();
     for i in 0..PANES.len() {
@@ -793,9 +910,15 @@ fn build(mtm: MainThreadMarker) {
         }
         sw
     };
-    let button = |title: &str, action: objc2::runtime::Sel| unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), tgt, Some(action), mtm) };
+    let button = |title: &str, action: objc2::runtime::Sel| {
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&NSString::from_str(title), tgt, Some(action), mtm) };
+        crate::ui::make_ordinary(&b);
+        b
+    };
     let popup = |items: Vec<String>, selected: usize, action: objc2::runtime::Sel| {
         let p = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+        p.setControlSize(objc2_app_kit::NSControlSize::Large);
+        crate::ui::make_field(&p);
         for t in items {
             p.addItemWithTitle(&NSString::from_str(&t));
         }
@@ -808,6 +931,8 @@ fn build(mtm: MainThreadMarker) {
     };
     let pulldown = |action: objc2::runtime::Sel| {
         let p = NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, true);
+        p.setControlSize(objc2_app_kit::NSControlSize::Large);
+        crate::ui::make_field(&p);
         unsafe {
             p.setTarget(tgt);
             p.setAction(Some(action));
@@ -828,21 +953,34 @@ fn build(mtm: MainThreadMarker) {
     p.title("General");
     let launcher = button(&s.launcher, sel!(recordLauncher:));
     let clipboard = button(&s.clipboard, sel!(recordClipboard:));
-    p.row("Search shortcut", &[(&launcher, VALUE_W, 28.0)], None);
-    p.row("Clipboard shortcut", &[(&clipboard, VALUE_W, 28.0)], None);
+    p.row("Search shortcut", &[(&launcher, VALUE_W, CONTROL_H)], None);
+    p.row("Clipboard shortcut", &[(&clipboard, VALUE_W, CONTROL_H)], None);
     p.group();
     let login = switch(false, sel!(loginToggled:));
     p.row("Open at login", &[(&login, 40.0, 22.0)], None);
     let slider = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(s.glass, 0.0, 1.0, tgt, Some(sel!(glassChanged:)), mtm) };
     slider.setContinuous(true);
     let glass_help = help();
-    glass_help.setStringValue(ns_string!("Darker reads better over bright windows"));
+    glass_help.setStringValue(ns_string!("Darker is easier to read"));
     p.row("Glass", &[(&slider, VALUE_W, 24.0)], Some(&glass_help));
+    // The slider's two ends, named for what they do, under them; the help line keeps to the left.
+    let sf = slider.frame();
+    for (word, x, align) in [("Clear", sf.origin.x, objc2_app_kit::NSTextAlignment::Left), ("Dark", sf.origin.x + sf.size.width - 60.0, objc2_app_kit::NSTextAlignment::Right)] {
+        let t = text(mtm, word, 12.0, tokens::color::dark::TEXT);
+        t.setFont(Some(&crate::font::sans(12.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
+        t.setAlignment(align);
+        t.setFrame(NSRect::new(NSPoint::new(x, sf.origin.y - 18.0), NSSize::new(60.0, 16.0)));
+        v.addSubview(&t);
+    }
+    let gf = glass_help.frame();
+    glass_help.setFrame(NSRect::new(gf.origin, NSSize::new(CW - VALUE_W - 16.0, gf.size.height)));
     p.group();
+    let updates = switch(s.updates, sel!(updatesToggled:));
+    let update = button("Check Now", sel!(updatePressed:));
+    let update_status = help();
+    p.row("Look for updates", &[(&updates, 40.0, 22.0), (&update, BUTTON_W, CONTROL_H)], Some(&update_status));
     let welcome = button("Show…", sel!(openWelcome:));
-    let version = help();
-    version.setStringValue(ns_string!(concat!("Livae ", env!("CARGO_PKG_VERSION"))));
-    p.row("Welcome", &[(&welcome, BUTTON_W, 28.0)], Some(&version));
+    p.row("Welcome", &[(&welcome, BUTTON_W, CONTROL_H)], None);
     views.push(v);
 
     // Search: how many rows, where files are looked for, and what the empty search shows.
@@ -852,16 +990,16 @@ fn build(mtm: MainThreadMarker) {
     let results = popup(RESULTS.iter().map(|n| n.to_string()).collect(), RESULTS.iter().position(|&n| n == s.results).unwrap_or(4), sel!(resultsChanged:));
     let results_help = help();
     results_help.setStringValue(ns_string!("The clipboard shows the same number"));
-    p.row("Results shown", &[(&results, VALUE_W, 28.0)], Some(&results_help));
+    p.row("Results shown", &[(&results, VALUE_W, CONTROL_H)], Some(&results_help));
     let recent = switch(s.recent_apps, sel!(recentToggled:));
     p.row("Show most used apps", &[(&recent, 40.0, 22.0)], None);
     p.group();
     let add = button("Add…", sel!(addFolder:));
-    let reset = button("Home Only", sel!(resetFolders:));
+    let reset = button("Use Home Only", sel!(resetFolders:));
     // Where it looks, with Desktop, Documents and Downloads in the same line (macOS asks for those apart).
     let folders = help();
     let private_allow = button("Allow…", sel!(allowFolders:));
-    p.row("Search in", &[(&add, BUTTON_W, 28.0), (&reset, BUTTON_W, 28.0), (&private_allow, BUTTON_W, 28.0)], Some(&folders));
+    p.row("Search in", &[(&add, BUTTON_W, CONTROL_H), (&reset, 132.0, CONTROL_H), (&private_allow, BUTTON_W, CONTROL_H)], Some(&folders));
     views.push(v);
 
     // Clipboard: pasting, how much is kept, what is never recorded.
@@ -871,18 +1009,19 @@ fn build(mtm: MainThreadMarker) {
     let paste = switch(s.paste, sel!(pasteToggled:));
     let allow = button("Allow…", sel!(allowAccessibility:));
     let paste_status = help();
-    p.row("Paste into the app in front", &[(&paste, 40.0, 22.0), (&allow, BUTTON_W, 28.0)], Some(&paste_status));
+    p.row("Paste into the app in front", &[(&paste, 40.0, 22.0)], Some(&paste_status));
+    let paste_access = Permission::new(&mut p, "Accessibility", &allow);
     p.group();
     let keep = popup(HISTORY.iter().map(|n| format!("{n} items")).collect(), HISTORY.iter().position(|&n| n == s.history).unwrap_or(1), sel!(historyChanged:));
-    p.row("Keep", &[(&keep, VALUE_W, 28.0)], None);
+    p.row("Keep", &[(&keep, VALUE_W, CONTROL_H)], None);
     let clear_btn = button("Clear…", sel!(clearHistory:));
     let history_count = help();
-    p.row("History", &[(&clear_btn, BUTTON_W, 28.0)], Some(&history_count));
+    p.row("History", &[(&clear_btn, BUTTON_W, CONTROL_H)], Some(&history_count));
     p.group();
     let ignore_add = button("Add…", sel!(addIgnored:));
     let ignore_reset = button("Reset", sel!(resetIgnored:));
     let ignored = help();
-    p.row("Never record from", &[(&ignore_add, BUTTON_W, 28.0), (&ignore_reset, BUTTON_W, 28.0)], Some(&ignored));
+    p.row("Never record from", &[(&ignore_add, BUTTON_W, CONTROL_H), (&ignore_reset, BUTTON_W, CONTROL_H)], Some(&ignored));
     views.push(v);
 
     // Breaks.
@@ -894,10 +1033,10 @@ fn build(mtm: MainThreadMarker) {
     p.row("Break reminders", &[(&breaks_on, 40.0, 22.0)], Some(&breaks_status));
     p.group();
     let every = popup(BREAK_EVERY.iter().map(|m| format!("{m} min")).collect(), BREAK_EVERY.iter().position(|&m| m == s.breaks.mini_every_min).unwrap_or(1), sel!(breakEveryChanged:));
-    p.row("Every", &[(&every, VALUE_W, 28.0)], None);
+    p.row("Every", &[(&every, VALUE_W, CONTROL_H)], None);
     let length_label = |sec: u32| if sec < 60 { format!("{sec} s") } else { format!("{} min", sec / 60) };
     let length = popup(BREAK_SECONDS.iter().map(|&sec| length_label(sec)).collect(), BREAK_SECONDS.iter().position(|&x| x == s.breaks.mini_seconds).unwrap_or(0), sel!(breakLengthChanged:));
-    p.row("Length", &[(&length, VALUE_W, 28.0)], None);
+    p.row("Length", &[(&length, VALUE_W, CONTROL_H)], None);
     let weekends = switch(s.breaks.weekends_off, sel!(weekendsToggled:));
     p.row("Weekends off", &[(&weekends, 40.0, 22.0)], None);
     views.push(v);
@@ -911,7 +1050,7 @@ fn build(mtm: MainThreadMarker) {
     p.row("Evening journal", &[(&journal_on, 40.0, 22.0)], Some(&journal_status));
     p.group();
     let at = popup(JOURNAL_AT.iter().map(|t| t.to_string()).collect(), JOURNAL_AT.iter().position(|&t| t == s.journal.at).unwrap_or(2), sel!(journalAtChanged:));
-    p.row("Ask at", &[(&at, VALUE_W, 28.0)], None);
+    p.row("Ask at", &[(&at, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
     // Sound: the devices kept in use, and the equaliser.
@@ -920,19 +1059,20 @@ fn build(mtm: MainThreadMarker) {
     p.title("Sound");
     let outputs = pulldown(sel!(outputPicked:));
     let outputs_help = help();
-    outputs_help.setStringValue(ns_string!("The first one connected is always used"));
-    p.row("Output", &[(&outputs, VALUE_W, 28.0)], Some(&outputs_help));
+
+    p.row("Output", &[(&outputs, VALUE_W, CONTROL_H)], Some(&outputs_help));
     let inputs = pulldown(sel!(inputPicked:));
-    p.row("Microphone", &[(&inputs, VALUE_W, 28.0)], None);
+    p.row("Microphone", &[(&inputs, VALUE_W, CONTROL_H)], None);
     p.group();
     let eq = switch(s.sound.eq, sel!(eqToggled:));
     let eq_allow = button("Allow…", sel!(allowAudio:));
     let eq_status = help();
-    p.row("Equaliser", &[(&eq, 40.0, 22.0), (&eq_allow, BUTTON_W, 28.0)], Some(&eq_status));
+    p.row("Equaliser", &[(&eq, 40.0, 22.0)], Some(&eq_status));
+    let eq_access = Permission::new(&mut p, "Audio access", &eq_allow);
     let eq_edit = button("Edit…", sel!(editEq:));
     let curves_help = help();
     curves_help.setStringValue(ns_string!("A 10-band EQ, filters and a boost for each output"));
-    p.row("Curves", &[(&eq_edit, BUTTON_W, 28.0)], Some(&curves_help));
+    p.row("Curves", &[(&eq_edit, BUTTON_W, CONTROL_H)], Some(&curves_help));
     views.push(v);
 
     // Text expansion: on or off, and the file that holds the snippets, quicklinks and command shortcuts.
@@ -941,12 +1081,14 @@ fn build(mtm: MainThreadMarker) {
     p.title("Text Expansion");
     let expansion = switch(s.expansion, sel!(expansionToggled:));
     let expansion_status = help();
+    let expansion_allow = button("Allow…", sel!(allowAccessibility:));
     p.row("Expand snippets as you type", &[(&expansion, 40.0, 22.0)], Some(&expansion_status));
+    let expansion_access = Permission::new(&mut p, "Accessibility", &expansion_allow);
     p.group();
     let edit = button("Edit…", sel!(editFile:));
     let edit_help = help();
     edit_help.setStringValue(ns_string!("Snippets, quicklinks and command shortcuts"));
-    p.row("Settings file", &[(&edit, BUTTON_W, 28.0)], Some(&edit_help));
+    p.row("Settings file", &[(&edit, BUTTON_W, CONTROL_H)], Some(&edit_help));
     views.push(v);
 
     // Shortcut recording: the next key press in this window becomes the shortcut; Esc cancels.
@@ -991,9 +1133,9 @@ fn build(mtm: MainThreadMarker) {
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
-            window, glass, launcher, clipboard, paste_status, allow, folders, home_only: reset, ignored, ignore_reset, history_count,
-            breaks_status, journal_status, private_allow, login, expansion, expansion_status, outputs, inputs, eq,
-            eq_status, eq_allow, panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
+            window, glass, launcher, clipboard, folders, home_only: reset, ignored, ignore_reset, history_count,
+            breaks_status, journal_status, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });
     show_pane("general");

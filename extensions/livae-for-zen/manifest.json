@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Livae for Zen",
-  "version": "1.5.1",
+  "version": "1.7.0",
   "description": "A quiet pause, and a philosopher, before the feed.",
   "browser_specific_settings": {
     "gecko": {
@@ -17,11 +17,7 @@
     "nativeMessaging"
   ],
   "host_permissions": [
-    "*://*.twitter.com/*",
-    "*://*.x.com/*",
-    "*://*.reddit.com/*",
-    "*://*.youtube.com/*",
-    "*://*.instagram.com/*"
+    "*://*/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -52,6 +48,18 @@
       "matches": [
         "<all_urls>"
       ]
+    }
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.x.com/*",
+        "*://*.twitter.com/*"
+      ],
+      "js": [
+        "path-guard.js"
+      ],
+      "run_at": "document_start"
     }
   ]
 }

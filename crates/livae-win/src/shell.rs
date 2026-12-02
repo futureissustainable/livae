@@ -81,6 +81,104 @@ pub fn edit(path: &Path) {
     }
 }
 
+/// Run a program, script or "All apps" entry as administrator (Windows asks first). Installers and PowerShell
+/// scripts have no "runas" verb of their own, so their host program is elevated instead.
+pub fn run_as(target: &str, args: &str) -> bool {
+    use windows::Win32::UI::Shell::{SHParseDisplayName, ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+    let lower = target.to_lowercase();
+    let (file, params) = if lower.ends_with(".msi") {
+        ("msiexec.exe".to_string(), format!("/i \"{target}\""))
+    } else if lower.ends_with(".ps1") {
+        ("powershell.exe".to_string(), format!("-NoExit -ExecutionPolicy Bypass -File \"{target}\""))
+    } else {
+        (target.to_string(), args.to_string())
+    };
+    unsafe {
+        let (file_w, params_w) = (HSTRING::from(file.as_str()), HSTRING::from(params.as_str()));
+        // An "All apps" entry (shell:AppsFolder\...) is no file: Windows elevates it through the entry's own verb.
+        let mut pidl = std::ptr::null_mut();
+        let item = file.starts_with("shell:") && SHParseDisplayName(&file_w, None, &mut pidl, 0, None).is_ok();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: if item { SEE_MASK_INVOKEIDLIST } else { 0 },
+            lpVerb: w!("runas"),
+            lpFile: if item { PCWSTR::null() } else { PCWSTR(file_w.as_ptr()) },
+            lpParameters: if params.is_empty() { PCWSTR::null() } else { PCWSTR(params_w.as_ptr()) },
+            lpIDList: pidl.cast(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let ok = ShellExecuteExW(&mut info).is_ok();
+        if !pidl.is_null() {
+            ILFree(Some(pidl));
+        }
+        ok
+    }
+}
+
+/// Whether Windows offers "Run as administrator" for an "All apps" entry (Terminal does, most Store apps do not).
+pub fn can_elevate(item: &str) -> bool {
+    use windows::core::PSTR;
+    use windows::Win32::UI::Shell::{IContextMenu, BHID_SFUIObject, CMF_NORMAL, GCS_VERBW};
+    use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID};
+    unsafe {
+        let Ok(shell) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(item), None) else { return false };
+        let Ok(menu) = shell.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { return false };
+        let Ok(h) = CreatePopupMenu() else { return false };
+        let mut found = false;
+        if menu.QueryContextMenu(h, 0, 1, 0x7FFF, CMF_NORMAL).is_ok() {
+            for pos in 0..GetMenuItemCount(Some(h)) {
+                let id = GetMenuItemID(h, pos);
+                if id == 0 || id == u32::MAX {
+                    continue; // separators and submenus
+                }
+                let mut verb = [0u16; 64];
+                if menu.GetCommandString(id as usize - 1, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
+                    let len = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+                    if String::from_utf16_lossy(&verb[..len]).eq_ignore_ascii_case("runas") {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = DestroyMenu(h);
+        found
+    }
+}
+
+/// Move a file or folder to the Recycle Bin, as Explorer's Delete does: no question, unless it is too big for the
+/// bin and would be deleted for good (Windows warns then).
+pub fn recycle(owner: HWND, path: &Path) -> bool {
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IFileOperationProgressSink, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
+    };
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path.as_os_str()), None) else { return false };
+        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return false };
+        let _ = op.SetOwnerWindow(owner);
+        let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE;
+        if op.SetOperationFlags(flags).is_err() || op.DeleteItem(&item, None::<&IFileOperationProgressSink>).is_err() || op.PerformOperations().is_err() {
+            return false;
+        }
+        !op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(true)
+    }
+}
+
+/// The program a shortcut opens, when it names one (installer-advertised shortcuts do not).
+pub fn link_target(link: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::STGM_READ;
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        sl.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(link.as_os_str()), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
 /// Show the item selected in an Explorer window.
 pub fn reveal(path: &Path) {
     unsafe {

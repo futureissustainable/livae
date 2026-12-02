@@ -8,8 +8,11 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::time::Instant;
 
 use block2::RcBlock;
+use livae_core::games::view::{self as gview, Action as GameAction, Key as GameKey, Outcome, Session};
+use livae_core::games::{self, GameId};
 use livae_core::journal::{self as core, Draft, Entry, Mode, NaiveDate, NaiveDateTime, Schedule, Tracker, DAY_COLORS, DAY_LABELS, MIN_CHARS};
 use livae_core::tokens::{self, color::dark};
 use objc2::rc::Retained;
@@ -31,6 +34,7 @@ use objc2_foundation::{
 };
 
 use crate::config::{self, Habit};
+use crate::games::{Canvas, Pointer};
 use crate::glass::Glass;
 use crate::ui::{self, SECONDARY, TERTIARY, TEXT};
 
@@ -41,27 +45,33 @@ const PAD_BOTTOM: f64 = 28.0;
 const INNER: f64 = W - 2.0 * PAD_X;
 const PANEL_RADIUS: f64 = 30.0;
 /// Top row (date and rating pills), the note, a hairline, the footer.
-const TOP_ROW: f64 = 28.0;
+const TOP_ROW: f64 = 32.0;
 const NOTE_GAP: f64 = 26.0;
 const NOTE_H: f64 = 190.0;
 const NOTE_SIZE: f64 = 24.0;
 /// 1.5 × 24.
 const NOTE_LINE: f64 = 36.0;
 const RULE_GAP: f64 = 20.0;
+/// Between the note and the habits' line under it.
+const HABITS_GAP: f64 = 16.0;
 const FOOTER_GAP: f64 = 18.0;
-const BUTTON_H: f64 = 40.0;
+/// Save and the dismiss text: standalone controls, 44 pt.
+const BUTTON_H: f64 = 44.0;
 const SAVE_W: f64 = 96.0;
 const PILL_RADIUS: f64 = 12.0;
 /// Space between footer items. Habit chips wrap onto more lines (8 apart) when they do not fit beside Save.
-const ITEM_GAP: f64 = 16.0;
+const ITEM_GAP: f64 = 24.0;
 /// Between the dismiss text, the counter and Save.
 const RIGHT_GAP: f64 = 12.0;
-const CHIP_H: f64 = 28.0;
+/// Habit toggles, the rating chips and the add button: compact pointer controls, 32 pt.
+const CHIP_H: f64 = 32.0;
 const LINE_GAP: f64 = 8.0;
 /// Habit chips keep this room around their content for the focus outline.
 const CHIP_MARGIN: f64 = 4.0;
-const BOX: f64 = 16.0;
-const ADD_W: f64 = 28.0;
+/// A habit's Yes and No: the rating chips' look, a little smaller.
+const CHOICE_H: f64 = 26.0;
+const CHOICE_TEXT: f64 = 13.0;
+const ADD_W: f64 = 32.0;
 const EDIT_W: f64 = 180.0;
 /// The hint or error line under the note; the note gives up this height while it shows.
 const NOTICE_H: f64 = 24.0;
@@ -72,6 +82,13 @@ const REFRONT_S: i64 = 25;
 /// Test runs and `--journal` write here, inside `config::support_dir()`, never in the vault.
 const TEST_FILE: &str = "journal-test.md";
 const ERROR_TEXT: &str = "Could not save. Check the file and retry.";
+/// Between the top row and the games picker (the note follows `NOTE_GAP` under it).
+const PICKER_GAP: f64 = 22.0;
+/// A test copy's finished games, beside its `journal-test.md`: never the real `games-state.json`.
+const GAMES_TEST_FILE: &str = "games-state-test.json";
+/// A game's clock: ten ticks a second, and every frame while a card glides to its place (`Session::animating`).
+const GAME_TICK: f64 = 0.1;
+const GAME_FRAME: f64 = 1.0 / 60.0;
 
 // Button tags: ratings 0 to 4; 30 dismiss, 31 save, 40 add a habit.
 const DISMISS_TAG: isize = 30;
@@ -115,6 +132,23 @@ struct Ui {
     backdrop: Retained<NSPanel>,
     window: Retained<Prompt>,
     glass: Glass,
+    /// Everything of the note itself; hidden as a whole while a game shows, so nothing typed is lost.
+    form: Retained<NSView>,
+    /// "Today's game" and its eight tiles, inside the note.
+    picker: Retained<Canvas>,
+    /// The game in place of the note.
+    game_view: Retained<Canvas>,
+    session: RefCell<Option<Session>>,
+    in_game: Cell<bool>,
+    game_clock: Cell<Instant>,
+    game_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// The game's clock runs at the frame pace now.
+    game_fast: Cell<bool>,
+    /// Today's finished games, for the picker's checks and scores.
+    results: RefCell<Vec<(GameId, String)>>,
+    /// The picker tile under the pointer, and the one the keyboard is on.
+    hover: Cell<Option<GameId>>,
+    picker_at: Cell<GameId>,
     date: Retained<NSTextField>,
     days: Vec<Retained<Pill>>,
     scroll: Retained<NSScrollView>,
@@ -126,7 +160,6 @@ struct Ui {
     editor: Retained<NSView>,
     field: Retained<NSTextField>,
     count: Retained<NSTextField>,
-    count_w: f64,
     notice_text: Retained<NSTextField>,
     notice_icon: Retained<NSImageView>,
     dismiss: Retained<Pill>,
@@ -438,8 +471,9 @@ pub struct ChipIvars {
 }
 
 define_class!(
-    /// A habit in the footer: a check box (dashed while unanswered, filled for Yes, a minus for No), its name,
-    /// and the current streak. A click or Space moves unanswered → Yes → No → Yes; right-click renames or removes.
+    /// A habit on its line: its name, then Yes and No (the chosen one filled, neither while not answered), then the
+    /// run. A click on Yes or No answers; on the name, or Space, moves unanswered → Yes → No → Yes; right-click
+    /// renames or removes.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "LivaeJournalHabit"]
@@ -484,8 +518,18 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             if event.modifierFlags().contains(NSEventModifierFlags::Control) {
                 self.context_menu(event);
+                return;
+            }
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            let (_, yes, no) = self.parts();
+            let index = self.ivars().index.get();
+            let inside = |r: NSRect| p.x >= r.origin.x && p.x <= r.origin.x + r.size.width;
+            if inside(yes) {
+                with_ui(|u| u.answer_habit(index, true));
+            } else if inside(no) {
+                with_ui(|u| u.answer_habit(index, false));
             } else {
-                toggle_habit(self.ivars().index.get());
+                toggle_habit(index);
             }
         }
 
@@ -538,23 +582,41 @@ impl HabitChip {
             None => 2,
         });
         unsafe { self.setAccessibilityValue(Some(&value)) };
+        self.setToolTip(Some(&NSString::from_str(match answer {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "Not answered yet: choose Yes or No",
+        })));
         self.setNeedsDisplay(true);
     }
 
     fn texts(&self) -> (Retained<NSAttributedString>, Option<Retained<NSAttributedString>>) {
         let iv = self.ivars();
         let font = regular(tokens::text::LABEL.size);
-        let color = ui::rgb(if iv.answer.get() == Some(true) { TEXT } else { SECONDARY });
+        let color = ui::rgb(if iv.answer.get().is_some() { TEXT } else { SECONDARY });
         let label = styled(&iv.label.borrow(), &font, &color, false);
+        // A run of 2 days or more follows the choices.
         let n = iv.streak.get();
-        let streak = (n >= 2).then(|| styled(&format!("{n} days"), &font, &ui::rgb(TERTIARY), false));
+        let streak = (iv.answer.get() == Some(true) && n >= 2).then(|| styled(&format!("{n} days"), &font, &ui::rgb(SECONDARY), false));
         (label, streak)
     }
 
-    /// Box, gap, name, and the streak when there is one; the frame adds the focus margin on both sides.
+    /// The name's width, and the Yes and No choices' frames, in the chip's flipped coordinates.
+    fn parts(&self) -> (f64, NSRect, NSRect) {
+        let (label, _) = self.texts();
+        let lw = label.size().width.ceil();
+        let h = self.bounds().size.height;
+        let w = |t: &str| styled(t, &medium(CHOICE_TEXT), &ui::rgb(TEXT), true).size().width.ceil() + 24.0;
+        let yes = rect(CHIP_MARGIN + lw + 10.0, (h - CHOICE_H) / 2.0, w("Yes"), CHOICE_H);
+        let no = rect(yes.origin.x + yes.size.width + 4.0, yes.origin.y, w("No"), CHOICE_H);
+        (lw, yes, no)
+    }
+
+    /// Name, Yes, No, and the run; the frame adds the focus margin on both sides.
     fn content_width(&self) -> f64 {
-        let (label, streak) = self.texts();
-        BOX + 8.0 + label.size().width.ceil() + streak.map_or(0.0, |s| 6.0 + s.size().width.ceil())
+        let (_, streak) = self.texts();
+        let (_, _, no) = self.parts();
+        no.origin.x + no.size.width - CHIP_MARGIN + streak.map_or(0.0, |s| 8.0 + s.size().width.ceil())
     }
 
     fn draw(&self) {
@@ -567,38 +629,28 @@ impl HabitChip {
             ui::rgb(dark::FOCUS).setStroke();
             ring.stroke();
         }
-        let top = ((h - BOX) / 2.0).round();
-        let outline = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(CHIP_MARGIN + 0.75, top + 0.75, BOX - 1.5, BOX - 1.5), 4.25, 4.25);
-        outline.setLineWidth(1.5);
-        match iv.answer.get() {
-            Some(true) => {
-                ui::rgb(TEXT).setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(CHIP_MARGIN, top, BOX, BOX), 5.0, 5.0).fill();
-            }
-            Some(false) => {
-                ui::rgb(dark::CONTROL_LINE).setStroke();
-                outline.stroke();
-                let minus = NSBezierPath::bezierPath();
-                minus.moveToPoint(NSPoint::new(CHIP_MARGIN + 4.5, top + BOX / 2.0));
-                minus.lineToPoint(NSPoint::new(CHIP_MARGIN + BOX - 4.5, top + BOX / 2.0));
-                minus.setLineWidth(1.5);
-                ui::rgb(SECONDARY).setStroke();
-                minus.stroke();
-            }
-            None => {
-                let dash = [2.5_f64, 2.0];
-                unsafe { outline.setLineDash_count_phase(dash.as_ptr(), 2, 0.0) };
-                ui::rgb(dark::CONTROL_LINE).setStroke();
-                outline.stroke();
-            }
-        }
         let (label, streak) = self.texts();
-        let x = CHIP_MARGIN + BOX + 8.0;
         let size = label.size();
-        label.drawAtPoint(NSPoint::new(x, ((h - size.height) / 2.0).round()));
+        label.drawAtPoint(NSPoint::new(CHIP_MARGIN, ((h - size.height) / 2.0).round()));
+        // Yes and No, both visible from the start: the answer is outlined in the text colour (quieter than the rating's
+        // colour and Save's light fill, the panel's two strong cues), neither while not answered.
+        let (_, yes, no) = self.parts();
+        for (r, word, chosen) in [(yes, "Yes", iv.answer.get() == Some(true)), (no, "No", iv.answer.get() == Some(false))] {
+            ui::white(0.06).setFill();
+            let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(outset(r, -0.75), CHOICE_H / 2.0 - 0.75, CHOICE_H / 2.0 - 0.75);
+            shape.fill();
+            if chosen {
+                shape.setLineWidth(1.5);
+                ui::rgb(TEXT).setStroke();
+                shape.stroke();
+            }
+            let t = styled(word, &medium(CHOICE_TEXT), &ui::rgb(if chosen { TEXT } else { SECONDARY }), true);
+            let ts = t.size();
+            t.drawAtPoint(NSPoint::new((r.origin.x + (r.size.width - ts.width) / 2.0).round(), (r.origin.y + (r.size.height - ts.height) / 2.0).round()));
+        }
         if let Some(s) = streak {
             let ss = s.size();
-            s.drawAtPoint(NSPoint::new(x + size.width.ceil() + 6.0, ((h - ss.height) / 2.0).round()));
+            s.drawAtPoint(NSPoint::new(no.origin.x + no.size.width + 8.0, ((h - ss.height) / 2.0).round()));
         }
     }
 
@@ -670,6 +722,13 @@ fn same(a: &AnyObject, b: &AnyObject) -> bool {
 
 /// What a key press in the prompt does.
 enum Key {
+    /// A key for the game on screen.
+    Game(GameKey, bool),
+    /// A key the game has no use for: swallowed, so it never types into the hidden note.
+    Swallow,
+    /// On the picker: an arrow, or Space and Return.
+    PickerStep(isize, isize),
+    PickerOpen,
     Escape,
     Save,
     Tab(bool),
@@ -700,11 +759,20 @@ impl Ui {
 
     /// Fill the form for `mode`: today's entry when editing, the kept draft after a snooze, else empty.
     fn prepare(&self, mode: Mode, now: NaiveDateTime) {
-        let today = now.date();
+        let today = core::day(now);
         self.mode.set(mode);
         self.saving.set(false);
         self.editing.set(None);
         self.notice.set(Notice::None);
+        // A prompt always opens on the note; a game half played today waits behind its tile.
+        if self.in_game.get() {
+            self.leave_game();
+        }
+        if self.session.borrow().as_ref().is_some_and(|g| g.date() != today) {
+            *self.session.borrow_mut() = None;
+        }
+        self.hover.set(None);
+        *self.results.borrow_mut() = games::state::results(&games_store(), today);
         let keys = keys(&habits());
         let saved = (mode == Mode::Edit).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
         let note = self.draft.borrow_mut().prepare(saved, today, &keys);
@@ -735,7 +803,7 @@ impl Ui {
         for c in chips.drain(..) {
             c.removeFromSuperview();
         }
-        let parent: &NSView = &self.glass.content;
+        let parent: &NSView = &self.form;
         *chips = (0..habits().len()).map(|i| HabitChip::new(mtm, i, parent)).collect();
     }
 
@@ -754,6 +822,195 @@ impl Ui {
         }
         self.refresh_chips();
         self.refresh_state();
+        self.refresh_picker();
+    }
+
+    /// The picker as it stands: today's results, the tile under the pointer, the keyboard's ring.
+    fn refresh_picker(&self) {
+        let cursor = self.picker.focused().then(|| self.picker_at.get());
+        self.picker.show(gview::picker(INNER as f32, &self.results.borrow(), self.hover.get(), cursor));
+    }
+
+    /// The pointer on the picker: the tile under it lights up; a click opens its game.
+    fn picker_pointer(&self, p: Pointer) {
+        let at = |x: f32, y: f32| match gview::picker(INNER as f32, &[], None, None).action_at(x, y) {
+            Some(GameAction::Open(g)) => Some(g),
+            _ => None,
+        };
+        match p {
+            Pointer::Move(x, y) | Pointer::Down(x, y) => {
+                let over = at(x, y);
+                if over != self.hover.get() {
+                    self.hover.set(over);
+                    self.refresh_picker();
+                }
+            }
+            Pointer::Up(x, y) => {
+                if let Some(g) = at(x, y) {
+                    self.open_game(g);
+                }
+            }
+            Pointer::Leave => {
+                if self.hover.take().is_some() {
+                    self.refresh_picker();
+                }
+            }
+            Pointer::Focus => self.refresh_picker(),
+        }
+    }
+
+    /// Show `id` in place of the note. The note's text, rating and answers stay as they are, behind the game; a
+    /// game of today that was left unfinished goes on where it stopped.
+    fn open_game(&self, id: GameId) {
+        if self.editing.get().is_some() {
+            self.finish_edit(true, false);
+        }
+        let today = core::day(core::now());
+        let keep = self.session.borrow().as_ref().is_some_and(|g| g.id() == id && g.date() == today && !g.finished());
+        if !keep {
+            *self.session.borrow_mut() = Some(Session::new(id, today).with_store(games_store()));
+        }
+        let dismiss = match self.mode.get() {
+            Mode::Due => format!("Snooze {}m", config::get().journal.snooze_min.max(1)),
+            Mode::Early | Mode::Edit => "Close".to_string(),
+        };
+        if let Some(g) = self.session.borrow_mut().as_mut() {
+            g.set_dismiss(&dismiss);
+        }
+        self.in_game.set(true);
+        self.picker_at.set(id);
+        self.hover.set(None);
+        self.form.setHidden(true);
+        self.game_view.setHidden(false);
+        self.fit_game();
+        self.redraw_game();
+        let view: &NSResponder = &self.game_view;
+        self.window.makeFirstResponder(Some(view));
+        // Its clock, its fading lines and Pulse's steps: ten times a second while it shows.
+        self.game_clock.set(Instant::now());
+        self.game_fast.set(false);
+        self.run_game_clock(GAME_TICK);
+    }
+
+    /// Start the game's clock at one tick every `every` seconds, in place of the one that ran.
+    fn run_game_clock(&self, every: f64) {
+        let tick = RcBlock::new(|_t: NonNull<NSTimer>| {
+            with_ui(|u| u.tick_game());
+        });
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(every, true, &tick) };
+        if let Some(old) = self.game_timer.replace(Some(timer)) {
+            old.invalidate();
+        }
+    }
+
+    /// Set the game's clock to what the game needs now: the frame pace while a card glides, else ten a second.
+    fn pace_game(&self) {
+        if !(self.showing.get() && self.in_game.get()) {
+            return;
+        }
+        let fast = self.session.borrow().as_ref().is_some_and(Session::animating);
+        if fast != self.game_fast.get() {
+            self.game_fast.set(fast);
+            self.run_game_clock(if fast { GAME_FRAME } else { GAME_TICK });
+        }
+    }
+
+    /// The visible part of the screen the prompt is on.
+    fn visible_frame(&self) -> NSRect {
+        let mtm = MainThreadMarker::new().unwrap();
+        self.window.screen().filter(|_| !crate::app::offscreen()).map(|s| s.visibleFrame()).unwrap_or_else(|| screen_frames(mtm).1)
+    }
+
+    /// Size the window for the game, centred on the note's middle and in the screen: smaller on a screen too low
+    /// for it (never larger, never under half), the canvas scaling its drawing to match.
+    fn fit_game(&self) {
+        let Some((w, h)) = self.session.borrow().as_ref().map(Session::size) else { return };
+        let visible = self.visible_frame();
+        let zoom = ((visible.size.height - 16.0) / h as f64).clamp(0.5, 1.0);
+        let (w, h) = ((w as f64 * zoom).round(), (h as f64 * zoom).round());
+        let f = self.window.frame();
+        let x = f.origin.x + (f.size.width - w) / 2.0;
+        let y = visible.origin.y + ((visible.size.height - h) / 2.0).max(0.0);
+        self.window.setFrame_display(rect(x.round(), y.round(), w, h), true);
+        self.game_view.setFrame(rect(0.0, 0.0, w, h));
+    }
+
+    fn redraw_game(&self) {
+        let scene = self.session.borrow().as_ref().map(Session::scene);
+        if let Some(scene) = scene {
+            self.game_view.show(scene);
+        }
+    }
+
+    fn tick_game(&self) {
+        let ms = self.game_clock.get().elapsed().as_millis().min(1000) as u32;
+        self.game_clock.set(Instant::now());
+        let changed = self.session.borrow_mut().as_mut().is_some_and(|g| g.tick(ms));
+        if changed && self.in_game.get() && self.showing.get() {
+            self.redraw_game();
+        }
+        self.pace_game();
+    }
+
+    /// The pointer on the game.
+    fn game_pointer(&self, p: Pointer) {
+        let outcome = {
+            let mut session = self.session.borrow_mut();
+            let Some(g) = session.as_mut() else { return };
+            match p {
+                Pointer::Down(x, y) => g.pointer_down(x, y),
+                Pointer::Move(x, y) => g.pointer_move(x, y),
+                Pointer::Up(x, y) => g.pointer_up(x, y),
+                Pointer::Leave => g.pointer_leave(),
+                Pointer::Focus => Outcome::None,
+            }
+        };
+        self.after_game(outcome);
+    }
+
+    fn game_key(&self, key: GameKey, shift: bool) {
+        let outcome = self.session.borrow_mut().as_mut().map_or(Outcome::None, |g| g.key(key, shift));
+        self.after_game(outcome);
+    }
+
+    /// What an input to the game came to.
+    fn after_game(&self, outcome: Outcome) {
+        match outcome {
+            Outcome::None => {}
+            Outcome::Redraw => self.redraw_game(),
+            Outcome::Back => self.close_game(),
+            Outcome::Dismiss => escape(),
+        }
+        self.pace_game();
+    }
+
+    /// The game's view and clock go; the note's controls are back. The window still has the game's size.
+    fn leave_game(&self) {
+        if let Some(g) = self.session.borrow_mut().as_mut() {
+            g.pause();
+        }
+        if let Some(t) = self.game_timer.take() {
+            t.invalidate();
+        }
+        self.in_game.set(false);
+        self.game_view.setHidden(true);
+        self.form.setHidden(false);
+        let f = self.window.frame();
+        self.window.setFrame_display(rect(f.origin.x + (f.size.width - W) / 2.0, f.origin.y, W, f.size.height), false);
+    }
+
+    /// Back to the note, exactly as it was left; the picker now shows what was finished.
+    fn close_game(&self) {
+        self.leave_game();
+        *self.results.borrow_mut() = games::state::results(&games_store(), core::day(core::now()));
+        self.layout();
+        let (visible, f) = (self.visible_frame(), self.window.frame());
+        let x = visible.origin.x + ((visible.size.width - f.size.width) / 2.0).max(0.0);
+        let y = visible.origin.y + ((visible.size.height - f.size.height) / 2.0).max(0.0);
+        self.window.setFrame_display(rect(x.round(), y.round(), f.size.width, f.size.height), true);
+        self.refresh_picker();
+        let note: &NSResponder = &self.note;
+        self.window.makeFirstResponder(Some(note));
     }
 
     /// Each chip's answer and streak: the run up to yesterday, plus today when Yes, ended by No.
@@ -772,8 +1029,26 @@ impl Ui {
         let entry = self.entry();
         let keys = keys(&habits());
         let n = entry.note_len();
-        self.count.setStringValue(&NSString::from_str(&format!("{n} / {MIN_CHARS}")));
-        self.count.setTextColor(Some(&ui::rgb(if n >= MIN_CHARS { TEXT } else { SECONDARY })));
+        // What Save still needs, all of it, in one line; once nothing is missing, just the note's length.
+        let mut need = Vec::new();
+        if entry.day.is_none() {
+            need.push("a rating".to_string());
+        }
+        match keys.iter().filter(|k| entry.habit(k).is_none()).count() {
+            0 => {}
+            1 => need.push("Yes or No for 1 habit".to_string()),
+            open => need.push(format!("Yes or No for {open} habits")),
+        }
+        if n < MIN_CHARS {
+            need.push(format!("{} more characters", MIN_CHARS - n));
+        }
+        let count = match need.len() {
+            0 => format!("{n} characters"),
+            1 => format!("Still needed: {}", need[0]),
+            k => format!("Still needed: {} and {}", need[..k - 1].join(", "), need[k - 1]),
+        };
+        self.count.setStringValue(&NSString::from_str(&count));
+        self.count.setTextColor(Some(&ui::rgb(if need.is_empty() { TEXT } else { SECONDARY })));
         self.placeholder.setHidden(!entry.note.is_empty());
         if self.notice.get() == Notice::Hint {
             match core::missing(&entry, &keys) {
@@ -792,6 +1067,8 @@ impl Ui {
         } else {
             self.save.paint(title, None, Some(&ui::white(0.16)), &ui::rgb(SECONDARY));
         }
+        // Until the entry is complete Save looks disabled (45%), and a press still says what is missing.
+        self.save.setAlphaValue(if ok || saving { 1.0 } else { 0.45 });
     }
 
     /// The line under the note: a hint (what Save still needs) or a failed save with its mark and, as a
@@ -814,6 +1091,13 @@ impl Ui {
     fn toggle(&self, index: usize) {
         let Some(h) = habits().into_iter().nth(index) else { return };
         self.draft.borrow_mut().toggle(&h.key);
+        self.refresh_chips();
+        self.refresh_state();
+    }
+
+    fn answer_habit(&self, index: usize, value: bool) {
+        let Some(h) = habits().into_iter().nth(index) else { return };
+        self.draft.borrow_mut().set(&h.key, value);
         self.refresh_chips();
         self.refresh_state();
     }
@@ -853,7 +1137,7 @@ impl Ui {
             (Edit::Add, Some(name)) => {
                 config::update(|s| s.journal.habits.push(Habit { label: name.clone(), key: name.clone() }));
                 self.draft.borrow_mut().add_habit(&name);
-                let today = core::now().date();
+                let today = core::day(core::now());
                 self.streak_base.borrow_mut().extend(core::streaks_before(&file(), &[name], today));
                 self.rebuild_chips();
             }
@@ -889,11 +1173,10 @@ impl Ui {
     fn layout(&self) {
         let chips = self.chips.borrow();
         let editing = self.editing.get();
-        // Right: the dismiss text, the counter and Save, 12 apart; the habits get everything left of them.
-        // The dismiss button's 8 pt sides belong to the gaps around its text.
+        // Footer: the counter on the left, the dismiss text and Save on the right. The habits have their own line
+        // above the hairline, so nothing in the footer has to squeeze.
         let dismiss_w = self.dismiss.frame().size.width;
-        let right_w = (dismiss_w - 16.0) + RIGHT_GAP + self.count_w + RIGHT_GAP + SAVE_W;
-        let avail = INNER - right_w - ITEM_GAP;
+        let avail = INNER;
 
         // Habits flow left to right, then the add button (or the name field).
         enum Item {
@@ -931,8 +1214,18 @@ impl Ui {
         }
         let lines = line + 1;
         let block = lines as f64 * CHIP_H + (lines - 1) as f64 * LINE_GAP;
-        let footer = block.max(BUTTON_H);
-        let bottom = PAD_BOTTOM + (footer - block) / 2.0;
+
+        // Footer: counter left, dismiss and Save right.
+        let ry = PAD_BOTTOM;
+        self.save.place(rect(W - PAD_X - SAVE_W, ry, SAVE_W, BUTTON_H));
+        let dismiss_x = W - PAD_X - SAVE_W - RIGHT_GAP + 8.0 - dismiss_w;
+        self.dismiss.place(rect(dismiss_x, ry, dismiss_w, BUTTON_H));
+        self.count.setFrame(rect(PAD_X, ry + (BUTTON_H - 20.0) / 2.0, (dismiss_x + 8.0 - ITEM_GAP - PAD_X).max(0.0), 20.0));
+        let rule_y = PAD_BOTTOM + BUTTON_H + FOOTER_GAP;
+        self.rule.setFrame(rect(PAD_X, rule_y, INNER, 1.0));
+
+        // The habits, on their line between the note and the hairline.
+        let bottom = rule_y + 1.0 + RULE_GAP;
         let line_y = |l: usize| bottom + block - CHIP_H * (l + 1) as f64 - LINE_GAP * l as f64;
         self.add.setHidden(editing == Some(Edit::Add));
         self.editor.setHidden(editing.is_none());
@@ -951,17 +1244,8 @@ impl Ui {
             c.setHidden(true);
         }
 
-        // Right: dismiss, counter, Save, centred on the footer.
-        let ry = PAD_BOTTOM + (footer - BUTTON_H) / 2.0;
-        self.save.place(rect(W - PAD_X - SAVE_W, ry, SAVE_W, BUTTON_H));
-        let cx = W - PAD_X - SAVE_W - RIGHT_GAP - self.count_w;
-        self.count.setFrame(rect(cx, ry + 10.0, self.count_w, 20.0));
-        self.dismiss.place(rect(cx - RIGHT_GAP + 8.0 - dismiss_w, ry, dismiss_w, BUTTON_H));
-
-        // Hairline, note (with the notice line under it), top row.
-        let rule_y = PAD_BOTTOM + footer + FOOTER_GAP;
-        self.rule.setFrame(rect(PAD_X, rule_y, INNER, 1.0));
-        let note_y = rule_y + 1.0 + RULE_GAP;
+        // Note (with the notice line under it), top row.
+        let note_y = bottom + block + HABITS_GAP;
         let notice = self.notice.get();
         let lift = if notice == Notice::None { 0.0 } else { NOTICE_H };
         self.scroll.setFrame(rect(PAD_X, note_y + lift, INNER, NOTE_H - lift));
@@ -971,7 +1255,14 @@ impl Ui {
         self.notice_icon.setHidden(notice != Notice::Error);
         let text_w = self.notice_text.attributedStringValue().size().width.ceil();
         self.notice_icon.setFrame(rect(W - PAD_X - text_w - 24.0, note_y + 4.0, 16.0, 16.0));
-        let top = note_y + NOTE_H + NOTE_GAP;
+        // Today's game, between the note and the top row.
+        let games = games_on();
+        self.picker.setHidden(!games);
+        let mut top = note_y + NOTE_H + NOTE_GAP;
+        if games {
+            self.picker.setFrame(rect(PAD_X, top, INNER, gview::PICKER_HEIGHT as f64));
+            top += gview::PICKER_HEIGHT as f64 + PICKER_GAP;
+        }
         self.date.setFrame(rect(PAD_X, top + 4.0, 300.0, 20.0));
         let mut right = W - PAD_X;
         for p in self.days.iter().rev() {
@@ -983,7 +1274,8 @@ impl Ui {
 
         let h = top + TOP_ROW + PAD_TOP;
         let f = self.window.frame();
-        if (f.size.height - h).abs() > 0.5 {
+        // While a game shows, the window has the game's size; the note takes its own back on return.
+        if (f.size.height - h).abs() > 0.5 && !self.in_game.get() {
             let y = f.origin.y + f.size.height - h;
             self.window.setFrame_display(rect(f.origin.x, y, W, h), true);
         }
@@ -1001,6 +1293,7 @@ impl Ui {
         self.ticket.set(self.ticket.get() + 1);
         let was = crate::motion::shown(&self.window);
         self.backdrop.orderFrontRegardless();
+        ui::test_backdrop(&self.backdrop);
         if crate::app::offscreen() {
             self.window.orderFrontRegardless();
         } else {
@@ -1031,6 +1324,13 @@ impl Ui {
         if let Some(t) = self.nag.take() {
             t.invalidate();
         }
+        // A game on screen stops its clock and fades out as it is; the next prompt opens on the note.
+        if let Some(g) = self.session.borrow_mut().as_mut() {
+            g.pause();
+        }
+        if let Some(t) = self.game_timer.take() {
+            t.invalidate();
+        }
         self.backdrop.removeChildWindow(&self.window);
         crate::motion::hide(&self.window, crate::motion::Kind::Bloom);
         crate::motion::hide(&self.backdrop, crate::motion::Kind::Fade);
@@ -1041,7 +1341,11 @@ impl Ui {
     fn tab(&self, back: bool) {
         let chips = self.chips.borrow();
         let rating: &NSView = &self.days[self.draft.borrow().day.unwrap_or(0)];
-        let mut stops: Vec<&NSView> = vec![rating, &self.note];
+        let mut stops: Vec<&NSView> = vec![rating];
+        if games_on() {
+            stops.push(&self.picker);
+        }
+        stops.push(&self.note);
         stops.extend(chips.iter().filter(|c| !c.isHidden()).map(|c| -> &NSView { c }));
         if !self.add.isHidden() {
             stops.push(&self.add);
@@ -1089,8 +1393,38 @@ impl Ui {
         let cmd = flags.contains(NSEventModifierFlags::Command);
         let shift = flags.contains(NSEventModifierFlags::Shift);
         let other = flags.intersects(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
+        // A game on screen takes every key (the note behind it must not be typed into); ⌘ shortcuts pass.
+        if self.in_game.get() {
+            if cmd {
+                return None;
+            }
+            let key = match ev.keyCode() {
+                36 | 76 => Some(GameKey::Enter),
+                51 => Some(GameKey::Backspace),
+                53 => Some(GameKey::Escape),
+                49 => Some(GameKey::Space),
+                123 => Some(GameKey::Left),
+                124 => Some(GameKey::Right),
+                125 => Some(GameKey::Down),
+                126 => Some(GameKey::Up),
+                48 => None,
+                _ => ev.charactersIgnoringModifiers().and_then(|s| s.to_string().chars().next()).filter(|c| !c.is_control() && *c != ' ' && !other).map(GameKey::Char),
+            };
+            return Some(key.map_or(Key::Swallow, |k| Key::Game(k, shift)));
+        }
         let focus = self.window.firstResponder();
         let focus: Option<&AnyObject> = focus.as_deref().map(|r| r as &AnyObject);
+        // On the picker: the arrows move between the tiles, Space or Return opens the game.
+        if focus.is_some_and(|f| same(f, &self.picker)) && !cmd && !other {
+            match ev.keyCode() {
+                123 => return Some(Key::PickerStep(-1, 0)),
+                124 => return Some(Key::PickerStep(1, 0)),
+                125 => return Some(Key::PickerStep(0, 1)),
+                126 => return Some(Key::PickerStep(0, -1)),
+                36 | 76 | 49 => return Some(Key::PickerOpen),
+                _ => {}
+            }
+        }
         let in_note = focus.is_some_and(|f| same(f, &self.note));
         if in_note && self.note.hasMarkedText() {
             return None; // an accent or IME composition owns Esc, Return and Tab
@@ -1210,7 +1544,18 @@ fn build(mtm: MainThreadMarker) -> Ui {
     window.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     let glass = Glass::new(mtm, PANEL_RADIUS, config::get().glass.max(0.85));
     window.setContentView(Some(&glass.root));
-    let v: &NSView = &glass.content;
+    // The note's controls live in one view, so a game can take their place and give it back untouched.
+    let form = NSView::initWithFrame(NSView::alloc(mtm), start);
+    form.setAutoresizingMask(fill);
+    glass.content.addSubview(&form);
+    form.setFrame(glass.content.bounds());
+    let game_view = Canvas::new(mtm, game_pointer, true);
+    game_view.setHidden(true);
+    glass.content.addSubview(&game_view);
+    let picker = Canvas::new(mtm, picker_pointer, false);
+    picker.setAccessibilityLabel(Some(ns_string!("Today's game")));
+    form.addSubview(&picker);
+    let v: &NSView = &form;
 
     // Styles: 14 regular (date, habits, counter, notices), 13 medium (ratings), 14 medium (buttons), 24 regular (note).
     let small = regular(tokens::text::LABEL.size);
@@ -1256,9 +1601,7 @@ fn build(mtm: MainThreadMarker) -> Ui {
 
     // The line under the note: what Save still needs, or a failed save with its mark.
     let notice_icon = NSImageView::new(mtm);
-    if let Some(img) = ui::symbol("exclamationmark.triangle.fill") {
-        notice_icon.setImage(Some(&img));
-    }
+    notice_icon.setImage(Some(&ui::icon(livae_core::icons::Icon::TriangleAlert, 16.0)));
     notice_icon.setContentTintColor(Some(&ui::rgb(tokens::color::status::ERROR)));
     notice_icon.setHidden(true);
     v.addSubview(&notice_icon);
@@ -1288,8 +1631,7 @@ fn build(mtm: MainThreadMarker) -> Ui {
     // Footer, right: the quiet dismiss text (titled per mode in `prepare`), the counter, the Save pill.
     let digits = crate::font::digits(tokens::text::LABEL.size, unsafe { NSFontWeightRegular });
     let count = text_label(mtm, "", &digits, SECONDARY, v);
-    count.setAlignment(NSTextAlignment::Right);
-    let count_w = styled("000 / 90", &digits, &ui::rgb(TEXT), false).size().width.ceil() + 2.0;
+    count.setAlignment(NSTextAlignment::Left);
     let dismiss = Pill::new(mtm, v, rect(0.0, 0.0, SAVE_W, BUTTON_H), PILL_RADIUS, DISMISS_TAG, sel!(dismiss:));
     let save = Pill::new(mtm, v, rect(0.0, 0.0, SAVE_W, BUTTON_H), PILL_RADIUS, SAVE_TAG, sel!(save:));
 
@@ -1303,6 +1645,17 @@ fn build(mtm: MainThreadMarker) -> Ui {
         backdrop,
         window,
         glass,
+        form,
+        picker,
+        game_view,
+        session: RefCell::new(None),
+        in_game: Cell::new(false),
+        game_clock: Cell::new(Instant::now()),
+        game_timer: RefCell::new(None),
+        game_fast: Cell::new(false),
+        results: RefCell::new(Vec::new()),
+        hover: Cell::new(None),
+        picker_at: Cell::new(GameId::Digits),
         date,
         days,
         scroll,
@@ -1314,7 +1667,6 @@ fn build(mtm: MainThreadMarker) -> Ui {
         editor,
         field,
         count,
-        count_w,
         notice_text,
         notice_icon,
         dismiss,
@@ -1332,11 +1684,44 @@ fn build(mtm: MainThreadMarker) -> Ui {
     }
 }
 
+fn picker_pointer(p: Pointer) {
+    with_ui(|u| u.picker_pointer(p));
+}
+
+fn game_pointer(p: Pointer) {
+    with_ui(|u| u.game_pointer(p));
+}
+
+/// The games picker is part of the note (`[journal] games`).
+fn games_on() -> bool {
+    config::get().journal.games
+}
+
+/// Where finished games are recorded: `games-state.json` in the support folder; a test copy (and anything opened
+/// with `--journal`) keeps its own file, as it keeps its own journal.
+fn games_store() -> PathBuf {
+    let test = crate::app::test_mode() || SCHED.with(|s| s.borrow().test_file.is_some());
+    config::support_dir().join(if test { GAMES_TEST_FILE } else { games::state::FILE })
+}
+
 /// Returns true when the prompt used the key.
 fn key_down(ev: &NSEvent) -> bool {
     let mtm = MainThreadMarker::new().unwrap();
     let Some(key) = with_ui(|u| u.key(ev, mtm)).flatten() else { return false };
     match key {
+        Key::Game(k, shift) => {
+            with_ui(|u| u.game_key(k, shift));
+        }
+        Key::Swallow => {}
+        Key::PickerStep(dx, dy) => {
+            with_ui(|u| {
+                u.picker_at.set(gview::picker_step(u.picker_at.get(), dx, dy));
+                u.refresh_picker();
+            });
+        }
+        Key::PickerOpen => {
+            with_ui(|u| u.open_game(u.picker_at.get()));
+        }
         Key::Escape => escape(),
         Key::Save => save(),
         Key::Tab(back) => {
@@ -1381,11 +1766,12 @@ fn done_on(day: NaiveDate) -> bool {
 
 /// Vesper (`com.mateus.vesper`) still running: it owns the evening prompt until the owner retires it.
 fn vesper_running() -> bool {
+    thread_local! {
+        static RUNNING: RefCell<crate::apps::Running> = RefCell::new(Default::default());
+    }
     let me = NSRunningApplication::currentApplication().processIdentifier();
-    NSWorkspace::sharedWorkspace().runningApplications().iter().any(|a| {
-        let id = a.bundleIdentifier().map(|s| s.to_string().to_lowercase()).unwrap_or_default();
-        let name = a.localizedName().map(|s| s.to_string()).unwrap_or_default();
-        a.processIdentifier() != me && (id.contains("vesper") || name == "Vesper")
+    RUNNING.with(|r| {
+        crate::apps::any_running(r, |pid, id, name| pid != me && (id.is_some_and(|id| id.to_lowercase().contains("vesper")) || name == Some("Vesper")))
     })
 }
 
@@ -1395,7 +1781,8 @@ fn changed() {
     }
 }
 
-fn showing() -> bool {
+/// The note (or a game in its place) is on screen.
+pub fn showing() -> bool {
     with_ui(|u| u.showing.get()).unwrap_or(false)
 }
 
@@ -1413,7 +1800,7 @@ fn check() {
     if !SCHED.with(|x| x.borrow().tracker.due(&s, now, false)) {
         return;
     }
-    if (!crate::app::offscreen() && vesper_running()) || done_on(now.date()) {
+    if (!crate::app::offscreen() && vesper_running()) || done_on(core::day(now)) {
         return;
     }
     open(Mode::Due);
@@ -1553,7 +1940,7 @@ pub fn install(mtm: MainThreadMarker) {
 /// Open now. Before the hour it can be closed until then; once today is saved it edits today's entry.
 pub fn show() {
     let now = core::now();
-    open(schedule().mode(now, done_on(now.date())));
+    open(schedule().mode(now, done_on(core::day(now))));
 }
 
 /// `--journal`: open with every read and write in a file under `config::support_dir()` (the fixture folder
@@ -1588,10 +1975,46 @@ pub fn show_test(fixture_file: Option<PathBuf>) {
     show();
 }
 
+/// `--game <id>` with `--journal`: the test note opens straight on that game.
+pub fn show_game_test(id: GameId) {
+    with_ui(|u| {
+        if u.showing.get() {
+            u.open_game(id);
+        }
+    });
+}
+
+/// The snooze still running, for the capsule under the menu bar: seconds left and whether that is the last
+/// minute. None while the prompt shows, with the capsule turned off, before a snooze, and once today is written.
+pub fn snooze_left() -> Option<(i64, bool)> {
+    let j = config::get().journal;
+    if !j.enabled || !j.snooze_pill || showing() {
+        return None;
+    }
+    // The cheap question first: most seconds of the day nothing is snoozed, and nothing else is looked at.
+    let (s, now) = (schedule(), core::now());
+    let left = SCHED.with(|x| x.borrow().tracker.countdown(&s, now, false))?;
+    (!vesper_running() && !done_on(core::day(now))).then_some((left, left < 60))
+}
+
+/// A click on the capsule: the snooze is over, the note is back at once.
+pub fn open_early() {
+    SCHED.with(|s| s.borrow_mut().tracker.wake());
+    let now = core::now();
+    if !done_on(core::day(now)) {
+        open(Mode::Due);
+    }
+}
+
+/// The capsule's countdown ran out: ask now, not at the next half minute.
+pub fn check_now() {
+    check();
+}
+
 pub fn state() -> JournalState {
     if !config::get().journal.enabled {
         JournalState::Off
-    } else if done_on(core::now().date()) {
+    } else if done_on(core::day(core::now())) {
         JournalState::Done
     } else {
         JournalState::Pending
@@ -1607,13 +2030,24 @@ pub fn status_line() -> String {
         return "Vesper is running".into();
     }
     let now = core::now();
-    let done = done_on(now.date());
+    let done = done_on(core::day(now));
     SCHED.with(|s| s.borrow().tracker.status(&schedule(), now, done))
+}
+
+/// Since when today's note has been due and not written (the menu's "Journal waits since 20:00"); None while it
+/// is off, early, done, or Vesper still runs.
+pub fn waiting_since() -> Option<core::NaiveTime> {
+    if !config::get().journal.enabled {
+        return None;
+    }
+    let now = core::now();
+    let since = schedule().waiting_since(now, done_on(core::day(now)))?;
+    (!vesper_running()).then_some(since)
 }
 
 /// Today's note is saved (for Settings, which shows the time in its own row).
 pub fn written_today() -> bool {
-    done_on(core::now().date())
+    done_on(core::day(core::now()))
 }
 
 /// Called after the prompt opens, closes or saves, so the menu bar can redraw ✷ / ✦ at once.

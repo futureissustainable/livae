@@ -31,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::glass::{self, glyph, gfx, Font, Panel, Trim, BAND, BAND_RADIUS, SECONDARY, TERTIARY, TEXT};
+use crate::glass::{self, gfx, Font, Panel, Trim, SECONDARY, TERTIARY, TEXT};
+use livae_core::icons::Icon;
 use crate::shell::{self, Pixels};
 use crate::{app, config};
 
@@ -348,7 +349,12 @@ pub fn install() {
     let mut history = History::new(history::load(&store_file()));
     history.reclassify();
     let mut c = Clipboard {
-        panel: Panel::new(glass::CLIP_FIELD, glass::CLIP_CARD, WIDTH, FIELD_H),
+        panel: {
+            let mut panel = Panel::new(glass::CLIP_FIELD, glass::CLIP_CARD, WIDTH, FIELD_H);
+            // As on the Mac: the list sits on frosted glass.
+            panel.card.look = Some(crate::liquid::Look::new(24.0, crate::liquid::Tint::Frosted));
+            panel
+        },
         band: crate::motion::Band::default(),
         field: Field::default(),
         history,
@@ -386,9 +392,12 @@ pub fn hide() {
     with(|c| c.hide(false));
 }
 
+pub fn showing() -> bool {
+    with(|c| c.panel.showing()).unwrap_or(false)
+}
+
 pub fn toggle() {
-    let open = with(|c| c.panel.showing()).unwrap_or(false);
-    if open { with(|c| c.hide(true)); } else { show(); }
+    if showing() { with(|c| c.hide(true)); } else { show(); }
 }
 
 pub fn set_query(q: &str) {
@@ -628,6 +637,7 @@ impl Clipboard {
             self.paint_all();
             return;
         }
+        let opened = std::time::Instant::now();
         self.band.reset();
         if prev.is_invalid() {
             self.panel.remember_front(crate::launcher::front());
@@ -649,6 +659,7 @@ impl Clipboard {
         self.caret = true;
         app::blink_on();
         self.paint_all();
+        glass::perf("clipboard_open", opened);
     }
 
     /// At the text caret when the app reports one, else at the mouse; above the line when there is no room below;
@@ -692,6 +703,10 @@ impl Clipboard {
         self.shown = self.history.order(self.field.text());
         self.selected = self.selected.min(self.shown.len().saturating_sub(1));
         self.first = self.first.min(self.selected);
+        // After a delete the list never starts past its last full screen (it showed fewer rows than fit).
+        if let Some(last) = self.shown.len().checked_sub(1) {
+            self.first = self.first.min(self.first_ending_at(last));
+        }
         self.layout();
     }
 
@@ -781,6 +796,16 @@ impl Clipboard {
     fn paste(&mut self, display_index: usize) {
         let Some(clip) = self.shown.get(display_index).and_then(|&i| self.history.clips.get(i)).cloned() else { return };
         let i = self.shown[display_index];
+        // The picture behind a clip is no longer on disk: the row goes and a line says why (Mateus, 11.11.2026).
+        if clip.kind == Kind::Image && !clip.image.as_ref().is_some_and(|name| clips_dir().join(name).is_file()) {
+            if let Some(c) = self.history.remove(i) {
+                remove_images(c.image);
+            }
+            self.save();
+            self.filter();
+            glass::toast("Image file is gone", glass::cursor());
+            return;
+        }
         if !self.put(&clip) {
             return;
         }
@@ -831,8 +856,11 @@ impl Clipboard {
         self.panel.follow();
         self.panel.capsule.draw(scale, |c| {
             c.glass(dark);
-            c.glyph(glyph::CLIPBOARD, 18.0, EDGE + 2.0, 0.0, 28.0, c.h, SECONDARY);
             let fmt = gfx().format(Font::Sans, QUERY, DWRITE_FONT_WEIGHT_NORMAL, false, false);
+            // Over clear glass: one faint glow behind the icon and the query.
+            let typed = gfx().width(if field.is_empty() { "Search clipboard" } else { field.text() }, &fmt);
+            c.text_scrim(EDGE + 7.0, (FIELD_X + typed).min(WIDTH - EDGE) - EDGE - 7.0);
+            c.icon(Icon::Clipboard, 18.0, EDGE + 7.0, (c.h - 18.0) / 2.0, SECONDARY);
             at = Some(c.field(field, &fmt, FIELD_X, WIDTH - FIELD_X - EDGE, "Search clipboard", caret));
         });
         if let Some(at) = at {
@@ -892,6 +920,9 @@ impl Clipboard {
         self.panel.card.band_timer(moving);
         self.panel.card.rows(rows.len());
         let selected = self.selected.saturating_sub(self.first);
+        // With no query the pinned items come first: a hairline from the card's edge parts them from the rest.
+        let query = !self.field.text().trim().is_empty();
+        let parts = (1..rows.len()).find(|&i| !query && rows[i - 1].2.pinned && !rows[i].2.pinned);
         self.panel.card.draw(scale, |cv| {
             cv.glass(dark);
             if rows.is_empty() {
@@ -901,8 +932,13 @@ impl Clipboard {
             for (index, ((y, h, clip), (title, detail))) in rows.iter().zip(&texts).enumerate() {
                 cv.row(index, |cv| {
                     if index == selected {
-                        cv.round(INSET, band_y, WIDTH - 2.0 * INSET, band_h, BAND_RADIUS, glass::white(BAND));
+                        // The lit lane, from the card's left edge to the old band's right edge.
+                        cv.lane(0.0, band_y, WIDTH - INSET, band_h, target.1);
                     }
+                    if parts == Some(index) {
+                        cv.hairline(0.0, *y - 0.5, WIDTH);
+                    }
+                    let ink = if index == selected { glass::SELECTED } else { TEXT };
                     let (y, h) = (*y, *h);
                     let mid = y + h / 2.0;
                     // Age, quiet and right-aligned; the pin sits right before the age text.
@@ -910,7 +946,7 @@ impl Clipboard {
                     cv.text(&age, &small_right, WIDTH - EDGE - TIME_W, y, TIME_W, h, TERTIARY);
                     if clip.pinned {
                         let aw = g.width(&age, &small);
-                        cv.glyph(glyph::PIN, 12.0, WIDTH - EDGE - aw - 20.0, y, 14.0, h, TERTIARY);
+                        cv.icon(Icon::Pin, 12.0, WIDTH - EDGE - aw - 19.0, mid - 6.0, TERTIARY);
                     }
                     match clip.kind {
                         Kind::Image => {
@@ -928,7 +964,7 @@ impl Clipboard {
                         Kind::File => {
                             let name = g.fit(title, &body, 260.0, Trim::Middle);
                             let nw = g.width(&name, &body).min(264.0);
-                            cv.text(&name, &body, TEXT_X, y, nw + 4.0, h, TEXT);
+                            cv.text(&name, &body, TEXT_X, y, nw + 4.0, h, ink);
                             let dx = TEXT_X + nw + 12.0;
                             let folder = g.fit(detail, &small, (text_right - dx).max(0.0), Trim::Head);
                             cv.text(&folder, &small, dx, y, (text_right - dx).max(1.0), h, SECONDARY);
@@ -946,10 +982,10 @@ impl Clipboard {
                             let w = text_right - x;
                             let (l1, l2) = if h > 44.0 && detail.is_empty() { g.two_lines(title, fmt, w) } else { (title.clone(), detail.clone()) };
                             if h > 44.0 && !l2.is_empty() {
-                                cv.text(&l1, fmt, x, mid - 21.0, w, 21.0, TEXT);
-                                cv.text(&l2, fmt, x, mid, w, 21.0, TEXT);
+                                cv.text(&l1, fmt, x, mid - 21.0, w, 21.0, ink);
+                                cv.text(&l2, fmt, x, mid, w, 21.0, ink);
                             } else {
-                                cv.text(&l1, fmt, x, y, w, h, TEXT);
+                                cv.text(&l1, fmt, x, y, w, h, ink);
                             }
                         }
                     }
@@ -1014,7 +1050,12 @@ impl Clipboard {
                     self.query_changed();
                 }
             }
-            _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => self.paste(self.first + (vk.0 - b'1' as u16) as usize),
+            _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => {
+                // Rows differ in height: only the ones on screen have a number.
+                if let Some(i) = livae_core::rows::shortcut_row((vk.0 - b'0' as u16) as usize, self.first, self.fit_from(self.first)) {
+                    self.paste(i);
+                }
+            }
             _ => return false,
         }
         if self.panel.visible() {

@@ -251,7 +251,7 @@ fn mask(app: bool) -> NSDragOperation {
 }
 
 /// Move `path` to the Trash as Finder does (Put Back works); a refusal (a system app) shows where it was dropped.
-fn trash(path: &std::path::Path, at: NSPoint) {
+pub(crate) fn trash(path: &std::path::Path, at: NSPoint) {
     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let done = block2::RcBlock::new(move |_moved: NonNull<NSDictionary<NSURL, NSURL>>, error: *mut NSError| {

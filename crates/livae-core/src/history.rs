@@ -195,14 +195,23 @@ fn search_key(c: &Clip) -> String {
 }
 
 /// The saved history. One unreadable item (a kind from a newer build) is skipped, not the whole list; a file this
-/// build cannot read at all is kept aside as `clipboard.json.bad`, never overwritten.
+/// build cannot read at all (not JSON, damaged bytes) is kept aside as `clipboard.json.bad`, never overwritten.
 pub fn load(path: &Path) -> Vec<Clip> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let aside = || std::fs::rename(path, path.with_extension("json.bad"));
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        // Damaged bytes or no permission: out of the way, or the next copy would be saved over it.
+        Err(_) => {
+            let _ = aside();
+            return Vec::new();
+        }
+    };
     // A byte-order mark (a file written by Windows PowerShell) is not part of the JSON.
     match serde_json::from_str::<Vec<serde_json::Value>>(text.trim_start_matches('\u{feff}')) {
         Ok(items) => items.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect(),
         Err(_) => {
-            let _ = std::fs::rename(path, path.with_extension("json.bad"));
+            let _ = aside();
             Vec::new()
         }
     }

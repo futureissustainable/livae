@@ -44,6 +44,12 @@ impl Own {
     }
 }
 
+/// The item Cmd+1 to Cmd+9 (Ctrl on Windows) reaches: digit `n` is the nth row on screen, counted from `first`, the
+/// first item shown. None when fewer rows are on screen: an item that is not shown is never opened or pasted.
+pub fn shortcut_row(n: usize, first: usize, on_screen: usize) -> Option<usize> {
+    (1..=on_screen).contains(&n).then(|| first + n - 1)
+}
+
 pub enum Extra {
     Own(Own),
     Command(&'static Def),
@@ -93,6 +99,13 @@ mod tests {
         assert!(!kinds("github", Some(1)).contains(&"link"));
         assert!(kinds("shrug", None).contains(&"snippet"));
         assert!(kinds("left", None).len() <= 10);
+    }
+
+    #[test]
+    fn a_digit_reaches_only_a_row_on_screen() {
+        // Six rows on screen from the fourth item: 1 is item 3, 6 is item 8, 7 to 9 reach nothing.
+        assert_eq!((shortcut_row(1, 3, 6), shortcut_row(6, 3, 6)), (Some(3), Some(8)));
+        assert_eq!((shortcut_row(7, 3, 6), shortcut_row(9, 0, 4), shortcut_row(0, 0, 9)), (None, None, None));
     }
 
     #[test]

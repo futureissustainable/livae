@@ -1,10 +1,13 @@
 # Every push and pull request: the shared core's tests and lint, both apps built on their own systems, and the
-# Livae for Zen tests.
+# Livae for Zen tests. A push to main that passes all of it and changes the apps is then published as the newest
+# release (scripts/release.sh), which installed copies offer within the hour.
 name: CI
 on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   core:
     runs-on: ubuntu-latest
@@ -18,11 +21,24 @@ jobs:
       - run: cargo clippy -p livae-core --locked
   mac:
     runs-on: macos-latest
+    env:
+      CARGO_TARGET_DIR: target
     steps:
+      # The whole history: a build's number is its count of commits.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p livae-mac --locked
+      - run: bash scripts/build-mac.sh --package
+      - name: The packaged app starts and knows its commit
+        run: dist/Livae.app/Contents/MacOS/Livae --version | tee /dev/stderr | grep -F "($(git rev-list --count HEAD)) $(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/*.zip
+          if-no-files-found: error
   windows:
     runs-on: windows-latest
     steps:
@@ -30,6 +46,51 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p livae-win --locked
+  # The Windows program people get, built as it always was: from Linux with mingw-w64.
+  windows-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 zip
+      - run: cargo build --release -p livae-win --locked --target x86_64-pc-windows-gnu
+      - name: Pack
+        run: |
+          mkdir -p dist/Livae
+          cp target/x86_64-pc-windows-gnu/release/livae.exe LICENSE dist/Livae/
+          cp assets/fonts/OFL.txt "dist/Livae/Livae Sans OFL.txt"
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          (cd dist && zip -qr "Livae-$VERSION-windows-x64.zip" Livae)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+  windows-starts:
+    needs: windows-package
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      # Unpacked with the same tar.exe an installed Livae uses.
+      - run: |
+          "$SYSTEMROOT/System32/tar.exe" -xf dist/*.zip -C dist
+          dist/Livae/livae.exe --version > said.txt
+          cat said.txt
+          grep -F "($(git rev-list --count HEAD)) $(git rev-parse HEAD)" said.txt
   livae-for-zen:
     runs-on: ubuntu-latest
     steps:
@@ -39,3 +100,26 @@ jobs:
           node-version: 22
       - run: node --test
         working-directory: extensions/livae-for-zen-tests
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [core, mac, windows, windows-package, windows-starts, livae-for-zen]
+    runs-on: ubuntu-latest
+    # One at a time, in order: a release is never cut off half way.
+    concurrency: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Pack Livae for Zen
+        run: |
+          VERSION=$(jq -r .version extensions/livae-for-zen/manifest.json)
+          (cd extensions/livae-for-zen && zip -qr "../../dist/livae-for-zen-$VERSION.xpi" . -x README.md)
+      - run: bash scripts/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -273,6 +273,11 @@ impl Scheduler {
         }
     }
 
+    /// A break is due now: its warning is counting down (the menu-bar mark and menu say so).
+    pub fn due(&self, r: &Rules) -> bool {
+        matches!(self.status(r), Status::Next { seconds, .. } if r.notice > 0.0 && seconds <= r.notice)
+    }
+
     /// Start the coming break now; `long` forces its kind. Never while breaks are off or another break app runs.
     pub fn start_now(&mut self, r: &Rules, now: f64, long: Option<bool>) -> Action {
         if !r.enabled || self.running.is_some() || self.last.is_some_and(|t| t.other_app) {
@@ -324,6 +329,15 @@ impl Scheduler {
     pub fn delay(&mut self, r: &Rules) -> Action {
         self.postponed = false;
         self.worked = self.target(r) - r.delay;
+        self.close()
+    }
+
+    /// "Skip break", in the warning or during any break, strict ones too (Mateus, 03.11.2026: simpler and clearer than
+    /// "Delay 30 min"): this break does not happen or ends now, uncounted, and the timer starts over, so the next break
+    /// is a full interval away.
+    pub fn skip_break(&mut self) -> Action {
+        self.postponed = false;
+        self.worked = 0.0;
         self.close()
     }
 
@@ -570,6 +584,18 @@ mod tests {
     }
 
     #[test]
+    fn due_only_while_the_warning_counts_down() {
+        let mut sim = Sim::new(short());
+        sim.step(0.0);
+        sim.run(56);
+        assert!(!sim.s.due(&sim.r));
+        sim.run(1);
+        assert!(sim.s.due(&sim.r));
+        sim.run(3);
+        assert!(!sim.s.due(&sim.r), "on the break itself");
+    }
+
+    #[test]
     fn strict_break_cannot_be_skipped() {
         let mut sim = Sim::new(short());
         sim.step(0.0);
@@ -614,6 +640,20 @@ mod tests {
         assert!(sim.s.running().is_some_and(|b| b.strict));
         assert_eq!(sim.s.delay(&sim.r), Action::End);
         assert_eq!(sim.status(), Status::Next { seconds: 120.0, long: false });
+    }
+
+    #[test]
+    fn skip_break_from_the_warning_or_a_strict_break() {
+        let mut sim = Sim::new(short());
+        sim.step(0.0);
+        assert_eq!(sim.run(57).last(), Some(&(57, Action::Notice { seconds: 3, long: false })));
+        assert_eq!(sim.s.skip_break(), Action::None);
+        assert_eq!(sim.status(), Status::Next { seconds: sim.r.every, long: false });
+        assert_eq!(sim.starts(61), vec![(60, false)]);
+        // During a strict break: it ends now, uncounted, and the next one is a full interval away.
+        assert!(sim.s.running().is_some_and(|b| b.strict));
+        assert_eq!(sim.s.skip_break(), Action::End);
+        assert_eq!(sim.status(), Status::Next { seconds: sim.r.every, long: false });
     }
 
     #[test]

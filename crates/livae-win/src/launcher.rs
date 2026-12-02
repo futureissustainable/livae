@@ -5,7 +5,8 @@
 //! Store apps) ranked by match and use, files from a name index of the user's folders (built off the UI thread,
 //! refreshed every 10 minutes), quicklinks, commands, snippets, and "Search the web" last. Keys: Up/Down, Enter opens, Ctrl+Enter shows the file in
 //! Explorer, Ctrl+1..9 opens a row (the numbers show while Ctrl is held), Esc closes. Mouse: hover selects, a
-//! click opens. It hides when it loses the focus.
+//! click opens. A right-click, the menu key or Shift+F10 opens the system menu of an app or file row (Open, Run as
+//! administrator, Open file location, Copy path, Uninstall or Delete). It hides when it loses the focus.
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use livae_core::commands;
 use livae_core::field::Field;
 use livae_core::quicklinks::{self, Hit};
+use livae_core::row_menu::{self, Action, Row};
 use livae_core::rows::{self, Extra, Own};
 use livae_core::search::rank_words_scored;
 use livae_core::settings::{Platform, Settings};
@@ -29,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::FOLDERID_Recent;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::glass::{self, glyph, gfx, Font, Panel, Trim, BAND, BAND_RADIUS, SECONDARY, TERTIARY, TEXT};
+use crate::glass::{self, gfx, Font, Panel, Trim, SECONDARY, TERTIARY, TEXT};
+use livae_core::icons::Icon;
 use crate::{app, config, shell};
 
 const WIDTH: f32 = 720.0;
@@ -50,6 +53,8 @@ const MAX_INDEX: usize = 200_000;
 const WM_CHECK_FOCUS: u32 = WM_APP + 30;
 /// Posted when a pressed row is dragged; handled outside the launcher's borrow, as the drag runs its own loop.
 const WM_DRAG_ROW: u32 = WM_APP + 31;
+/// Posted to open a row's menu (wParam the row, lParam 1 from the keyboard); outside the borrow, like a drag.
+const WM_ROW_MENU: u32 = WM_APP + 32;
 
 #[derive(Clone)]
 pub struct App {
@@ -59,7 +64,7 @@ pub struct App {
     /// The shortcut file, for Ctrl+Enter.
     pub path: Option<PathBuf>,
     /// Settings pages and system tools: arguments for `launch`, the kind shown beside the name, hidden search words,
-    /// and where the icon comes from.
+    /// and where the icon comes from (set for these alone).
     pub args: Option<&'static str>,
     pub detail: &'static str,
     pub keywords: &'static str,
@@ -110,6 +115,14 @@ struct Entry {
 pub struct Index {
     entries: Vec<Entry>,
     built: Instant,
+    /// What matched the last query, so a longer one looks only at those (it lives and dies with these entries).
+    narrow: std::sync::Mutex<livae_core::files::Narrow>,
+}
+
+impl Index {
+    fn new(entries: Vec<Entry>) -> Index {
+        Index { entries, built: Instant::now(), narrow: Default::default() }
+    }
 }
 
 pub struct Launcher {
@@ -136,6 +149,8 @@ pub struct Launcher {
     apps_ready: bool,
     apps_scanning: bool,
     apps_scanned: Option<Instant>,
+    /// Files sent to the Recycle Bin from the menu, kept out of the results while the index still lists them.
+    removed: Vec<PathBuf>,
 }
 
 thread_local! {
@@ -189,6 +204,7 @@ pub fn install() {
         apps_ready: false,
         apps_scanning: false,
         apps_scanned: None,
+        removed: Vec::new(),
     };
     LAUNCHER.with(|c| *c.borrow_mut() = Some(l));
     with(|l| l.rescan_apps());
@@ -204,9 +220,12 @@ pub fn hide() {
     with(|l| l.hide(false));
 }
 
+pub fn showing() -> bool {
+    with(|l| l.panel.showing()).unwrap_or(false)
+}
+
 pub fn toggle() {
-    let open = with(|l| l.panel.showing()).unwrap_or(false);
-    if open { with(|l| l.hide(true)); } else { show(); }
+    if showing() { with(|l| l.hide(true)); } else { show(); }
 }
 
 pub fn set_query(q: &str) {
@@ -281,7 +300,7 @@ fn build_index(roots: &[PathBuf], fixture: bool) -> Index {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             if entries.len() >= MAX_INDEX {
-                return Index { entries, built: Instant::now() };
+                return Index::new(entries);
             }
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_symlink() {
@@ -304,7 +323,7 @@ fn build_index(roots: &[PathBuf], fixture: bool) -> Index {
             }
         }
     }
-    Index { entries, built: Instant::now() }
+    Index::new(entries)
 }
 
 /// Names of files and folders opened lately, from Windows' Recent items ("report.pdf.lnk").
@@ -425,6 +444,7 @@ impl Launcher {
             self.paint_all();
             return;
         }
+        let opened = Instant::now();
         self.band.reset();
         self.panel.remember_front(crate::clipboard::front());
         self.field.clear();
@@ -455,6 +475,7 @@ impl Launcher {
         self.caret = true;
         app::blink_on();
         self.paint_all();
+        glass::perf("launcher_open", opened);
     }
 
     fn hide(&mut self, restore: bool) {
@@ -559,8 +580,11 @@ impl Launcher {
                             let e = &ix.entries[i];
                             usage.boost(&e.path) + if e.recent { 500 } else { 0 }
                         };
-                        let hits = livae_core::files::rank(&q, ix.entries.iter().map(|e| (&*e.name, e.depth)), boost, cap);
-                        items.extend(hits.into_iter().map(|i| Item::File(PathBuf::from(&*ix.entries[i].path), ix.entries[i].dir)));
+                        let mut narrow = ix.narrow.lock().unwrap_or_else(|e| e.into_inner());
+                        let hits = narrow.rank(&q, ix.entries.len(), |i| (&*ix.entries[i].name, ix.entries[i].depth), boost, cap);
+                        let removed = &self.removed;
+                        let gone = |p: &Path| removed.iter().any(|r| r == p) && !p.exists();
+                        items.extend(hits.into_iter().map(|i| (PathBuf::from(&*ix.entries[i].path), ix.entries[i].dir)).filter(|(p, _)| !gone(p)).map(|(p, d)| Item::File(p, d)));
                     }
                     None if self.scope == Scope::Files => items.push(Item::Indexing),
                     None => {}
@@ -724,6 +748,95 @@ impl Launcher {
         }
     }
 
+    /// What the right-click menu offers for row `i` (nothing: no menu).
+    fn actions(&self, i: usize) -> Vec<Action> {
+        let row = match self.items.get(i) {
+            Some(Item::App(a)) => {
+                let app = &self.apps[*a];
+                if app.icon.is_some() {
+                    Row::System { program: !app.launch.contains(':') }
+                } else if let Some(p) = &app.path {
+                    Row::App { file: Some(p), elevates: false }
+                } else {
+                    Row::App { file: None, elevates: shell::can_elevate(&app.launch) }
+                }
+            }
+            Some(Item::File(p, dir)) => Row::File { path: p, dir: *dir },
+            _ => return Vec::new(),
+        };
+        row_menu::actions(row, Platform::Windows)
+    }
+
+    /// The menu for row `i`: its owner, where it opens (at the pointer, or under the row from the keyboard) and
+    /// its actions.
+    fn menu_for(&self, i: usize, keyboard: bool) -> Option<(windows::Win32::Foundation::HWND, POINT, Vec<Action>)> {
+        let actions = self.actions(i);
+        if actions.is_empty() {
+            return None;
+        }
+        let at = if keyboard {
+            let slot = i.saturating_sub(self.first) as f32;
+            POINT { x: self.panel.x + self.panel.px(TEXT_X), y: self.panel.top + self.panel.px(FIELD_H + glass::GAP + INSET + (slot + 1.0) * ROW_H) }
+        } else {
+            glass::cursor()
+        };
+        Some((self.panel.capsule.hwnd, at, actions))
+    }
+
+    fn menu_action(&mut self, i: usize, action: Action) {
+        match action {
+            Action::Open => self.open(i),
+            Action::RunAsAdmin => {
+                let (target, args, used) = match self.items.get(i) {
+                    Some(Item::App(a)) => {
+                        let app = &self.apps[*a];
+                        (app.launch.clone(), app.args.unwrap_or(""), app.name.clone())
+                    }
+                    Some(Item::File(p, _)) => (p.to_string_lossy().into_owned(), "", p.to_string_lossy().into_owned()),
+                    _ => return,
+                };
+                self.usage.bump(&used);
+                self.save_usage();
+                shell::run_as(&target, args);
+                self.hide(false);
+            }
+            Action::Reveal => {
+                self.selected = i;
+                self.reveal();
+            }
+            Action::CopyPath => {
+                // An app's shortcut gives the program it opens.
+                let path = match self.items.get(i) {
+                    Some(Item::App(a)) => self.apps[*a].path.as_ref().map(|p| shell::link_target(p).unwrap_or_else(|| p.clone())),
+                    Some(Item::File(p, _)) => Some(p.clone()),
+                    _ => None,
+                };
+                let Some(path) = path else { return };
+                crate::clipboard::put_text(&path.to_string_lossy());
+                let at = POINT { x: self.panel.x + self.panel.px(WIDTH / 2.0), y: self.panel.top + self.panel.px(FIELD_H / 2.0) };
+                self.hide(true);
+                glass::toast("Path copied", at);
+            }
+            Action::Uninstall => {
+                // Settings' Installed apps, where Windows runs the app's own uninstaller.
+                shell::open("ms-settings:appsfeatures");
+                self.hide(false);
+            }
+            // Runs outside the launcher's borrow (Windows may show its own window): see `row_menu`.
+            Action::Trash => {}
+        }
+    }
+
+    /// A file just sent to the Recycle Bin: the results show it no more.
+    fn forget(&mut self, path: PathBuf) {
+        self.removed.push(path);
+        refresh_index();
+        if self.panel.visible() {
+            self.rebuild();
+            self.paint_field();
+        }
+    }
+
     fn save_usage(&self) {
         if !config::test_mode() {
             let _ = self.usage.save(&usage_file());
@@ -783,8 +896,8 @@ impl Launcher {
         // No icon for the plain search, as in Spotlight; a scope shows its icon before the query.
         let (icon, hint) = match self.scope {
             Scope::All => (None, "Search apps and files"),
-            Scope::Apps => (Some(glyph::APPS), "Search applications"),
-            Scope::Files => (Some(glyph::FOLDER), "Search files by name"),
+            Scope::Apps => (Some(Icon::LayoutGrid), "Search applications"),
+            Scope::Files => (Some(Icon::Folder), "Search files by name"),
         };
         let enter = (!self.field.text().trim().is_empty()).then(|| self.enter_hint()).flatten();
         let field = &self.field;
@@ -792,17 +905,20 @@ impl Launcher {
         self.panel.follow();
         self.panel.capsule.draw(scale, |c| {
             c.glass(dark);
-            if let Some(icon) = icon {
-                c.glyph(icon, 20.0, EDGE + 2.0, 0.0, 28.0, c.h, SECONDARY);
-            }
             let fmt = gfx().format(Font::Sans, QUERY, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-            at = Some(c.field(field, &fmt, TEXT_X, WIDTH - TEXT_X - EDGE, hint, caret));
             // After the query, in grey, what Enter does: "– Open Notepad". Only while the query fits.
-            if let Some(h) = enter {
-                let hx = TEXT_X + gfx().width(field.text(), &fmt) + 12.0;
-                if hx + 80.0 <= WIDTH - EDGE {
-                    c.text(&format!("\u{2013} {h}"), &fmt, hx, 0.0, WIDTH - EDGE - hx, c.h, TERTIARY);
-                }
+            let typed = gfx().width(if field.is_empty() { hint } else { field.text() }, &fmt);
+            let after = enter.map(|h| (TEXT_X + typed + 12.0, format!("\u{2013} {h}"))).filter(|(hx, _)| hx + 80.0 <= WIDTH - EDGE);
+            // Over clear glass: one faint glow behind the icon, the query and the hint.
+            let start = if icon.is_some() { EDGE + 6.0 } else { TEXT_X };
+            let end = after.as_ref().map_or(TEXT_X + typed, |(hx, h)| (hx + gfx().width(h, &fmt)).min(WIDTH - EDGE));
+            c.text_scrim(start, end - start);
+            if let Some(icon) = icon {
+                c.icon(icon, 20.0, EDGE + 6.0, (c.h - 20.0) / 2.0, SECONDARY);
+            }
+            at = Some(c.field(field, &fmt, TEXT_X, WIDTH - TEXT_X - EDGE, hint, caret));
+            if let Some((hx, h)) = after {
+                c.text(&h, &fmt, hx, 0.0, WIDTH - EDGE - hx, c.h, TERTIARY);
             }
         });
         if let Some(at) = at {
@@ -845,7 +961,16 @@ impl Launcher {
             file: bool,
             on: bool,
             hint: String,
+            /// A hairline on its top edge: the empty search's groups part here.
+            parts: bool,
         }
+        // The empty search's groups: most used apps, the scopes, Livae's own windows.
+        let grouped = self.field.text().trim().is_empty() && self.scope == Scope::All;
+        let group = |item: &Item| match item {
+            Item::App(_) => 0,
+            Item::Scope(..) => 1,
+            _ => 2,
+        };
         let mut rows = Vec::new();
         for slot in 0..n {
             let i = self.first + slot;
@@ -871,13 +996,15 @@ impl Launcher {
                 file: matches!(item, Item::File(..)),
                 on: i == self.selected && selectable,
                 hint: if self.ctrl && selectable { format!("Ctrl+{}", slot + 1) } else { String::new() },
+                parts: grouped && slot > 0 && group(item) != group(&self.items[i - 1]),
             });
         }
         // Files: names in one column, folders aligned in a second one.
         let hint_w = 64.0;
         let right = WIDTH - EDGE - hint_w;
         let name_col = rows.iter().filter(|r| r.file).map(|r| g.width(&g.fit(&r.title, &body, 420.0, Trim::Middle), &body)).fold(0.0f32, f32::max);
-        let (scale, dark) = (self.panel.scale, self.darkness() * 0.8);
+        // The frosted card is a step lighter than the capsule; Liquid Glass has the Mac's card tint instead.
+        let (scale, dark) = (self.panel.scale, self.darkness() * if glass::liquid_wanted() { 1.0 } else { 0.8 });
         let target = (INSET + self.selected.saturating_sub(self.first) as f32 * ROW_H, ROW_H);
         let ((band_y, band_h), moving) = self.band.at(target, self.first);
         self.panel.card.band_timer(moving);
@@ -887,12 +1014,16 @@ impl Launcher {
             for (index, r) in rows.iter().enumerate() {
                 c.row(index, |c| {
                     if r.on {
-                        c.round(INSET, band_y, WIDTH - 2.0 * INSET, band_h, BAND_RADIUS, glass::white(BAND));
+                        // The lit lane, from the card's left edge to the old band's right edge.
+                        c.lane(0.0, band_y, WIDTH - INSET, band_h, ROW_H);
+                    }
+                    if r.parts {
+                        c.hairline(0.0, r.y - 0.5, WIDTH);
                     }
                     if let Some((key, source)) = &r.icon {
                         c.picture(key, source, EDGE + 3.0, r.y + (ROW_H - ICON) / 2.0, ICON, ICON, 0.0);
                     }
-                    let color = if r.quiet { TERTIARY } else { TEXT };
+                    let color = if r.on { glass::SELECTED } else if r.quiet { TERTIARY } else { TEXT };
                     if r.answer {
                         let tw = g.width(&r.title, &answer).min(right - TEXT_X);
                         c.text(&r.title, &answer, TEXT_X, r.y, right - TEXT_X, ROW_H, color);
@@ -984,7 +1115,11 @@ impl Launcher {
                     self.query_changed();
                 }
             }
-            _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => self.open(self.first + (vk.0 - b'1' as u16) as usize),
+            _ if cmd && (b'1' as u16..=b'9' as u16).contains(&vk.0) => {
+                if let Some(i) = livae_core::rows::shortcut_row((vk.0 - b'0' as u16) as usize, self.first, self.rows()) {
+                    self.open(i);
+                }
+            }
             _ => return false,
         }
         if self.panel.visible() {
@@ -1072,6 +1207,27 @@ impl Launcher {
                 }
                 Some(LRESULT(0))
             }
+            WM_RBUTTONDOWN if card => Some(LRESULT(0)),
+            // The row under the pointer is selected first, then its menu opens.
+            WM_RBUTTONUP if card => {
+                if let Some(i) = self.slot_at(lparam).filter(|&i| !matches!(self.items[i], Item::Empty | Item::Indexing)) {
+                    self.armed = None;
+                    self.selected = i;
+                    self.paint_card();
+                    self.paint_field();
+                    unsafe {
+                        let _ = PostMessageW(Some(self.panel.card.hwnd), WM_ROW_MENU, WPARAM(i), LPARAM(0));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            // The menu key and Shift+F10 (Windows sends these with no point): the selected row's menu.
+            WM_CONTEXTMENU if lparam.0 as u32 == u32::MAX => {
+                unsafe {
+                    let _ = PostMessageW(Some(self.panel.card.hwnd), WM_ROW_MENU, WPARAM(self.selected), LPARAM(1));
+                }
+                Some(LRESULT(0))
+            }
             WM_LBUTTONUP if card => {
                 self.press = None;
                 if let Some(i) = self.slot_at(lparam) {
@@ -1097,7 +1253,38 @@ pub fn message(part: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<
         }
         return Some(LRESULT(0));
     }
+    if msg == WM_ROW_MENU {
+        row_menu(wparam.0, lparam.0 != 0);
+        return Some(LRESULT(0));
+    }
     with(|l| l.handle(part, msg, wparam, lparam)).flatten()
+}
+
+/// The system menu for row `i`, run outside the launcher's borrow: the menu has its own message loop.
+fn row_menu(i: usize, keyboard: bool) {
+    let Some((owner, at, actions)) = with(|l| l.menu_for(i, keyboard)).flatten() else { return };
+    let picked = unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        for a in &actions {
+            let _ = AppendMenuW(m, MF_STRING, a.id() as usize + 1, &windows::core::HSTRING::from(a.label(Platform::Windows)));
+        }
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, at.x, at.y, None, owner, None);
+        let _ = DestroyMenu(m);
+        cmd.0 as u32
+    };
+    let Some(action) = picked.checked_sub(1).and_then(Action::from_id) else { return };
+    if action != Action::Trash {
+        with(|l| l.menu_action(i, action));
+        return;
+    }
+    let Some(path) = with(|l| match l.items.get(i) {
+        Some(Item::File(p, _)) => Some(p.clone()),
+        _ => None,
+    })
+    .flatten() else { return };
+    if shell::recycle(owner, &path) {
+        with(|l| l.forget(path));
+    }
 }
 
 /// `--dump`: the panel's geometry and the text of every row on screen, one per line.
@@ -1109,6 +1296,7 @@ pub fn dump() -> String {
         let _ = writeln!(s, "query {:?}", l.field.text());
         let _ = writeln!(s, "scope {:?}", l.scope);
         let _ = writeln!(s, "scale {}", l.panel.scale);
+        let _ = writeln!(s, "glass {} (device: {})", if crate::config::liquid_glass() { "liquid" } else { "frosted" }, crate::liquid::describe());
         let _ = writeln!(s, "capsule {cap}");
         let _ = writeln!(s, "card {card}");
         let _ = writeln!(s, "apps {}", l.apps.len());

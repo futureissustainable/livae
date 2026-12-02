@@ -6,3 +6,6 @@ dist/
 Thumbs.db
 # Working notes of the author's own setup (machines, schedules); not part of the project.
 PLAN.md
+# Personal hard blocks for a local Livae for Zen build (see extensions/livae-for-zen/blocks.js).
+extensions/livae-for-zen/blocks.json
+extensions/livae-for-zen/sites.json

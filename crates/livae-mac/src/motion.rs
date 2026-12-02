@@ -48,7 +48,7 @@ pub fn shown(window: &NSWindow) -> bool {
     window.isVisible() && window.alphaValue() > 0.0
 }
 
-fn reduce() -> bool {
+pub(crate) fn reduce() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
@@ -77,7 +77,7 @@ fn pose(view: &NSView, sx: f64, sy: f64, anchor: (f64, f64), dy: f64) -> CATrans
 }
 
 /// Set a layer value at once, without an implicit animation.
-fn now(f: impl FnOnce()) {
+pub(crate) fn now(f: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     f();

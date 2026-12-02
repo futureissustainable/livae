@@ -14,7 +14,7 @@ use objc2_quartz_core::CAGradientLayer;
 /// How the glass is tinted from top to bottom.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tint {
-    /// Frosted glass, black at the top fading to a dark veil: windows full of text.
+    /// Clear glass under a darker veil, black at the top: windows full of text.
     Frosted,
     /// The macOS 27 Spotlight capsule: clear Liquid Glass, dark behind the text, fully clear at the bottom so the
     /// refraction and the lit edge show.
@@ -62,9 +62,10 @@ impl Glass {
             // Start at the same frame as the views inside: from a zero frame, autoresizing leaves them offset
             // after a resize (a one-row card had its row 12 pt low and clipped).
             let g = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
-            // Regular blurs what is behind enough to read over busy screens; Clear keeps it sharp and refracted,
-            // the way the Spotlight capsule looks. The gradient removes the grey and carries the text.
-            g.setStyle(if tint == Tint::Frosted { NSGlassEffectViewStyle::Regular } else { NSGlassEffectViewStyle::Clear });
+            // Clear on every panel (Mateus, 08.11.2026: Regular's frost read as a bug; Clear "is actually what
+            // liquid glass is like"): sharp and refracted, the way the Spotlight capsule looks. The black gradient,
+            // not frost, keeps the text readable.
+            g.setStyle(NSGlassEffectViewStyle::Clear);
             g.setCornerRadius(radius);
             g.setContentView(Some(&inner));
             (Retained::into_super(g.clone()), Some(g))
@@ -85,9 +86,10 @@ impl Glass {
     pub fn set_darkness(&self, darkness: f64) {
         let d = darkness.clamp(0.0, 1.0);
         let stops: &[(f64, f64)] = match self.tint {
-            Tint::Frosted => &[(0.0, 0.92), (1.0, 0.45)],
+            // Text sits on every part of these panels: dark enough at the bottom too, over a bright desktop.
+            Tint::Frosted => &[(0.0, 0.92), (1.0, 0.72)],
             Tint::Capsule => &[(0.0, 0.88), (0.55, 0.62), (1.0, 0.0)],
-            Tint::Card => &[(0.0, 0.90), (1.0, 0.66)],
+            Tint::Card => &[(0.0, 0.90), (1.0, 0.80)],
         };
         let colors: Vec<_> = stops.iter().map(|&(_, a)| NSColor::colorWithWhite_alpha(0.0, a * d).CGColor()).collect();
         // CGColor is toll-free bridged to an object, which is what the layer's colour array holds.

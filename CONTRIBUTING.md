@@ -13,4 +13,5 @@ Pull requests are welcome, from a typo to a feature such as Focus (see Upcoming 
   build of the front end you changed (CI runs all of them).
 - **Respects privacy.** Livae keeps everything on the person's machine. Anything that watches what they type is off
   until they turn it on; anything that goes online does so only for something they asked (money rates are fetched
-  after a money question, not before).
+  after a money question, not before). The one exception is the look for a new version: a single small
+  file from GitHub, nothing sent about the person, and a switch to turn it off.

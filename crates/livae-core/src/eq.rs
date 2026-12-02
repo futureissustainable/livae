@@ -316,19 +316,25 @@ impl Chain {
             return;
         }
         for frame in frames.chunks_exact_mut(channels) {
-            let mut sum = 0.0;
-            for (ch, sample) in frame.iter_mut().enumerate().take(used) {
-                let mut x = *sample as f64;
-                for (c, s) in self.coeffs.iter().zip(self.state.iter_mut()) {
-                    let z = &mut s[ch];
-                    let y = c.b0 * x + z[0];
-                    z[0] = c.b1 * x - c.a1 * y + z[1];
-                    z[1] = c.b2 * x - c.a2 * y;
-                    x = y;
+            // Stage by stage for every channel at once: the channels do not wait for each other, and each one's
+            // sums are the same as running it alone.
+            let mut x = [0.0f64; MAX_CHANNELS];
+            for (v, sample) in x.iter_mut().zip(frame.iter()).take(used) {
+                *v = *sample as f64;
+            }
+            for (c, s) in self.coeffs.iter().zip(self.state.iter_mut()) {
+                for (v, z) in x.iter_mut().zip(s.iter_mut()).take(used) {
+                    let y = c.b0 * *v + z[0];
+                    z[0] = c.b1 * *v - c.a1 * y + z[1];
+                    z[1] = c.b2 * *v - c.a2 * y;
+                    *v = y;
                 }
-                x *= self.gain;
-                sum += x;
-                *sample = x as f32;
+            }
+            let mut sum = 0.0;
+            for (sample, v) in frame.iter_mut().zip(x).take(used) {
+                let v = v * self.gain;
+                sum += v;
+                *sample = v as f32;
             }
             if let Some(l) = self.limiter.as_mut() {
                 let g = l.gain(sum);

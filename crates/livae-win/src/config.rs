@@ -71,6 +71,7 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 # results: rows the search shows at once (4 to 15); the clipboard panel is the same size.\n\
 # currency: default currency code, e.g. \"EUR\"; empty uses your region.\n\
 # expansion: turn typed triggers on or off.\n\
+# updates: look for a new version on GitHub when Livae starts and every hour; nothing installs without your click.\n\
 # [[snippets]]: trigger and text; {date} {time} {clipboard} {cursor}.\n\
 # [[quicklinks]]: name, keyword, url; {query} in the URL becomes your search words.\n\
 # [hotkeys]: command id = shortcut, e.g. left-half = \"Hyper+Left\".\n\
@@ -82,14 +83,69 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 # [sound]: outputs and inputs = device names, first choice first; whenever a device comes or goes, the first one\n\
 #   connected is put in use. eq = true runs [[sound.profiles]] through Equalizer APO (free; tick the output in its Configurator):\n\
 #   device = the output's name (empty: every output), bands = 10 dB values 32 Hz to 16 kHz, boost = dB, filters = AutoEq text.\n\
+# [windows]: liquid_glass = true draws Liquid Glass (refraction, as on the Mac); false keeps the frosted glass.\n\
 # [breaks]: break reminders, off until enabled (minutes, seconds; strict breaks cannot be skipped).\n\
-# [journal]: the evening note; at = \"HH:MM\", file = the Markdown file it is written to (\"~\" is your user folder).\n\n";
+# [journal]: the evening note; at = \"HH:MM\", file = the Markdown file it is written to (\"~\" is your user folder).\n\
+#   games = false hides the daily games in the note; snooze_pill = false hides the countdown capsule after a snooze.\n\n";
 
 struct Current {
     settings: Settings,
     stamp: Option<SystemTime>,
     gate: Gate,
     gate_text: String,
+    windows: Windows,
+    windows_text: String,
+}
+
+/// Settings only the PC has, in their own `[windows]` table: the shared settings never read it, and saving keeps it
+/// as written (like the gate).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Windows {
+    /// Liquid Glass on the panels (src/liquid.rs); false: the frosted glass.
+    pub liquid_glass: bool,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self { liquid_glass: true }
+    }
+}
+
+impl Windows {
+    fn toml(&self) -> String {
+        format!("[windows]\nliquid_glass = {}\n", self.liquid_glass)
+    }
+}
+
+/// The `[windows]` table of a settings file and its text as written.
+fn windows_table(text: &str) -> (Windows, String) {
+    let (mut windows, mut raw, mut table) = (Windows::default(), String::new(), String::new());
+    for statement in statements(text.trim_start_matches('\u{feff}')) {
+        let t = statement.trim();
+        if t.starts_with('[') {
+            let header = t.split('#').next().unwrap_or_default();
+            table = header.chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect();
+        }
+        if table != "[windows]" {
+            continue;
+        }
+        raw.push_str(statement);
+        if let Some((key, value)) = t.split_once('=')
+            && key.trim().trim_matches(['"', '\'']) == "liquid_glass"
+        {
+            match value.split('#').next().unwrap_or_default().trim() {
+                "true" => windows.liquid_glass = true,
+                "false" => windows.liquid_glass = false,
+                _ => {}
+            }
+        }
+    }
+    (windows, raw)
+}
+
+/// Liquid Glass is on (`[windows] liquid_glass`, on unless set to false).
+pub fn liquid_glass() -> bool {
+    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(read).windows.liquid_glass)
 }
 
 thread_local! {
@@ -103,13 +159,27 @@ fn stamp() -> Option<SystemTime> {
 fn read() -> Current {
     let text = std::fs::read_to_string(settings_path()).unwrap_or_default();
     let (settings, gate, gate_text) = parse(&text).unwrap_or_default();
-    Current { settings, gate, gate_text, stamp: stamp() }
+    let (windows, windows_text) = windows_table(&text);
+    Current { settings, gate, gate_text, windows, windows_text, stamp: stamp() }
+}
+
+/// The settings file is there and does not parse, so Livae runs on the settings from before, or the defaults: the
+/// tray menu says so under what needs you (Mateus, 11.11.2026). Checked again only when the file changes.
+pub fn broken() -> bool {
+    thread_local! { static SEEN: std::cell::Cell<Option<(Option<SystemTime>, bool)>> = const { std::cell::Cell::new(None) }; }
+    let now = stamp();
+    if let Some((_, bad)) = SEEN.with(|s| s.get()).filter(|(at, _)| *at == now) {
+        return bad;
+    }
+    let bad = std::fs::read_to_string(settings_path()).is_ok_and(|t| !t.trim().is_empty() && parse(&t).is_none());
+    SEEN.with(|s| s.set(Some((now, bad))));
+    bad
 }
 
 /// First start: write the defaults so there is a file to edit.
 pub fn ensure_file() {
     if !test_mode() && !settings_path().exists() {
-        let _ = save(&Settings::default(), &Gate::default().toml());
+        let _ = save(&Settings::default(), &Gate::default().toml(), &Windows::default().toml());
     }
 }
 
@@ -122,8 +192,8 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
     let mut s = get();
     f(&mut s);
     if !test_mode() {
-        let gate_text = CURRENT.with(|c| c.borrow().as_ref().map(|c| c.gate_text.clone())).unwrap_or_default();
-        let _ = save(&s, &gate_text);
+        let (gate_text, windows_text) = CURRENT.with(|c| c.borrow().as_ref().map(|c| (c.gate_text.clone(), c.windows_text.clone()))).unwrap_or_default();
+        let _ = save(&s, &gate_text, &windows_text);
     }
     CURRENT.with(|c| {
         let mut c = c.borrow_mut();
@@ -142,14 +212,17 @@ pub fn reload() -> Option<(Settings, Settings)> {
         if cur.stamp == now {
             return None;
         }
+        // A file that cannot be read this moment (another program holds it, or it is being replaced) keeps the
+        // settings in use and is read again at the next check: the defaults here would be saved by the next change.
+        let Ok(text) = std::fs::read_to_string(settings_path()) else { return None };
         cur.stamp = now;
         // A half-edited file that does not parse keeps the settings in use; the next good save applies.
-        let (fresh, gate, gate_text) = match std::fs::read_to_string(settings_path()) {
-            Ok(text) => parse(&text)?,
-            Err(_) => (Settings::default(), Gate::default(), String::new()),
-        };
+        let (fresh, gate, gate_text) = parse(&text)?;
+        let (windows, windows_text) = windows_table(&text);
         cur.gate = gate;
         cur.gate_text = gate_text;
+        cur.windows = windows;
+        cur.windows_text = windows_text;
         if fresh == cur.settings {
             return None;
         }
@@ -237,7 +310,7 @@ pub fn gate() -> Gate {
 
 /// Keep Gate intact when an existing journal control saves shared settings. Stage the shared serializer's
 /// output before replacing the real file, so a failed write cannot discard Gate.
-fn save(s: &Settings, gate: &str) -> std::io::Result<()> {
+fn save(s: &Settings, gate: &str, windows: &str) -> std::io::Result<()> {
     let path = settings_path();
     let stage = path.with_extension("toml.livae-stage");
     let result = (|| {
@@ -245,6 +318,12 @@ fn save(s: &Settings, gate: &str) -> std::io::Result<()> {
         let mut text = std::fs::read_to_string(&stage)?;
         text.push('\n');
         text.push_str(gate);
+        if !windows.is_empty() {
+            text.push('\n');
+            text.push_str(windows);
+        }
+        // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
+        settings::keep_aside(&path, |t| parse(t).is_some());
         livae_core::write_atomic(&path, text.as_bytes())
     })();
     let _ = std::fs::remove_file(stage);
@@ -429,6 +508,17 @@ mod tests {
         assert!(parse("[gate]\nsites = []\n").unwrap().1.sites.is_empty());
         let defaults = Gate::default();
         assert_eq!(parse(&defaults.toml()).unwrap().1, defaults);
+    }
+
+    #[test]
+    fn windows_table_is_read_and_kept_as_written() {
+        let text = "glass = 0.7\n[windows]\nliquid_glass = false # frosted\n\n[journal]\nenabled = true\n";
+        let (w, raw) = windows_table(text);
+        assert!(!w.liquid_glass);
+        assert!(raw.contains("liquid_glass = false # frosted") && !raw.contains("[journal]"));
+        assert_eq!(windows_table(&raw).0, w, "saving appends the table as written");
+        assert!(windows_table("glass = 0.7\n").0.liquid_glass, "on when the table is missing");
+        assert_eq!(windows_table(&Windows::default().toml()).0, Windows::default());
     }
 }
 

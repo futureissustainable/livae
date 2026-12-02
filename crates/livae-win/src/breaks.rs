@@ -67,8 +67,8 @@ enum Fade {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Control {
     Postpone,
+    /// "Skip break" (it replaced Delay and the counted Skip, 03.11.2026).
     Delay,
-    Skip,
 }
 
 /// One break window, on one monitor.
@@ -91,7 +91,6 @@ struct State {
     away: Away,
     screens: Vec<Screen>,
     quote: Quote,
-    skip: bool,
     /// Minutes a long break can be put off by, when it can.
     postpone: Option<u32>,
     fade: Fade,
@@ -139,7 +138,6 @@ pub fn install() {
         away: Away::default(),
         screens: Vec::new(),
         quote: Quote { text: String::new(), author: None },
-        skip: false,
         postpone: None,
         fade: Fade::Shown,
         shown: None,
@@ -148,7 +146,7 @@ pub fn install() {
     STATE.with(|c| *c.borrow_mut() = Some(st));
 }
 
-fn idle_seconds() -> f64 {
+pub fn idle_seconds() -> f64 {
     let mut lii = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     if !unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
         return 0.0;
@@ -170,6 +168,18 @@ fn focus_assist() -> bool {
     let (mut stamp, mut profile, mut size) = (0u32, 0u32, 4u32);
     let status = unsafe { query(&QUIET_HOURS_PROFILE, std::ptr::null(), std::ptr::null(), &mut stamp, &mut profile as *mut u32 as *mut c_void, &mut size) };
     status >= 0 && profile != 0
+}
+
+/// Not a moment to put anything on screen: Focus assist is on, or the shell says an app runs full screen, a game
+/// has the display, or a presentation is showing (the states in which Windows itself holds its notifications back).
+pub fn quiet() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    // A test copy shows its windows whatever the owner is doing, so they can be checked.
+    if config::test_mode() {
+        return false;
+    }
+    let busy = unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| matches!(s, QUNS_BUSY | QUNS_PRESENTATION_MODE | QUNS_RUNNING_D3D_FULL_SCREEN));
+    busy || with(|st| st.focus).unwrap_or(false) || focus_assist()
 }
 
 /// Every second, from the app.
@@ -268,6 +278,12 @@ pub fn status_line() -> String {
     with(|st| st.scheduler.status(&r).line()).unwrap_or_default()
 }
 
+/// A break is due: its warning is counting down (the tray icon and menu say so).
+pub fn due() -> bool {
+    let r = rules();
+    with(|st| st.scheduler.due(&r)).unwrap_or(false)
+}
+
 /// A break is on screen (fading in or out included).
 pub fn on_screen() -> bool {
     with(|st| !st.screens.is_empty()).unwrap_or(false)
@@ -278,17 +294,41 @@ pub fn settled() -> bool {
     with(|st| st.screens.is_empty() || st.fade == Fade::Shown).unwrap_or(true)
 }
 
-/// "Break in 10 s" with Delay, at the top of the main monitor, refreshed every second until the break.
+thread_local! {
+    /// When the last chime played (GetTickCount ms), so a break that follows its warning does not chime twice.
+    static CHIMED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The break chime (Windows' own notification sound): with the warning, or with a break that comes without one,
+/// at most once in 30 s. A test copy only logs it.
+fn chime() {
+    let now = unsafe { GetTickCount() };
+    if CHIMED.with(|c| c.get().is_some_and(|t| now.wrapping_sub(t) < 30_000)) || !config::get().breaks.sound {
+        return;
+    }
+    CHIMED.with(|c| c.set(Some(now)));
+    if config::offscreen() {
+        eprintln!("livae: break chime (silent in a test copy)");
+        return;
+    }
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    unsafe {
+        let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// "Break in 10 s" with Skip break, at the top of the main monitor, refreshed every second until the break.
 fn notice(seconds: u32, long: bool) {
+    chime();
     let m = glass::monitor_at(POINT { x: 0, y: 0 });
     let top = POINT { x: (m.work.left + m.work.right) / 2, y: m.work.top + (16.0 * m.scale).round() as i32 };
     let text = format!("{} in {seconds} s", if long { "Long break" } else { "Break" });
-    glass::notice(&text, &format!("Delay {} min", config::get().breaks.delay_min.max(1)), top);
+    glass::notice(&text, Some(("Skip break", delay_from_notice)), top, 1600);
 }
 
-/// The warning's Delay: the coming break moves `delay_min` of work later.
+/// The warning's "Skip break": the coming break does not happen; the next one is a full interval away.
 pub fn delay_from_notice() {
-    act(|s, r, _, _| s.delay(r));
+    act(|s, _, _, _| s.skip_break());
     glass::hide_notice();
 }
 struct Display {
@@ -396,11 +436,9 @@ impl State {
         if let Some(m) = self.postpone {
             c.push((Control::Postpone, format!("Postpone {m} min")));
         }
-        // Delay is always there, strict breaks too: the way out when a break lands at the worst moment.
-        c.push((Control::Delay, format!("Delay {} min", config::get().breaks.delay_min.max(1))));
-        if self.skip {
-            c.push((Control::Skip, "Skip".to_string()));
-        }
+        // "Skip break" is always there, strict breaks too: the way out when a break lands at the worst moment. It
+        // replaces Delay and the counted Skip (one control, 03.11.2026).
+        c.push((Control::Delay, "Skip break".to_string()));
         c
     }
 
@@ -417,7 +455,7 @@ impl State {
     }
 
     /// Where the time line, the time and the controls go on a screen `h` tall: (line top, time top, controls top).
-    /// There is always a control (Delay), so the stack rises to keep it a margin above the bottom edge.
+    /// There is always a control (Skip break), so the stack rises to keep it a margin above the bottom edge.
     fn rows(&self, h: f32, long: bool) -> (f32, f32, f32) {
         let below = if long { TIME_GAP + ROW_H } else { 0.0 } + CONTROL_GAP + ROW_H;
         let from_bottom = LINE_Y.max(below + 8.0);
@@ -519,11 +557,10 @@ fn next_quote(st: &mut State) -> Quote {
 
 fn show(b: Break) {
     close_now();
+    chime();
     let r = rules();
-    let (_, local) = breaks::clock();
     let ready = with(|st| {
         st.quote = next_quote(st);
-        st.skip = st.scheduler.can_skip(local);
         st.postpone = st.scheduler.can_postpone(&r).then(|| (r.long_postpone / 60.0).round() as u32);
         let fg = unsafe { GetForegroundWindow() };
         st.prev = if fg.is_invalid() || app::is_ours(fg) { HWND::default() } else { fg };
@@ -692,8 +729,7 @@ pub fn message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<L
             let hit = with(|st| st.control_boxes(w, h, long).into_iter().find(|(_, _, bx, by, bw)| x >= *bx && x < bx + bw && y >= *by && y < by + HIT).map(|c| c.0)).flatten();
             match hit {
                 Some(Control::Postpone) => act(|s, r, _, _| s.postpone(r)),
-                Some(Control::Delay) => act(|s, r, _, _| s.delay(r)),
-                Some(Control::Skip) => act(|s, _, _, local| s.skip(local)),
+                Some(Control::Delay) => act(|s, _, _, _| s.skip_break()),
                 None => {}
             }
             Some(LRESULT(0))

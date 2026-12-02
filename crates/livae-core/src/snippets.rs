@@ -81,19 +81,28 @@ pub fn render(text: &str, now: chrono::NaiveDateTime, clipboard: impl FnOnce() -
             break;
         };
         let (name, format) = after[..close].split_once(':').map_or((&after[..close], None), |(n, f)| (n, Some(f)));
+        let written = &rest[open..open + close + 2];
         match name {
-            "date" => out.push_str(&now.format(format.unwrap_or("%d.%m.%Y")).to_string()),
-            "time" => out.push_str(&now.format(format.unwrap_or("%H:%M")).to_string()),
+            // A format chrono cannot read (a typo such as "%Q") stays as written.
+            "date" => out.push_str(&stamp(now, format.unwrap_or("%d.%m.%Y")).unwrap_or_else(|| written.to_string())),
+            "time" => out.push_str(&stamp(now, format.unwrap_or("%H:%M")).unwrap_or_else(|| written.to_string())),
             "clipboard" => out.push_str(&clipboard.take().and_then(|f| f()).unwrap_or_default()),
             "cursor" => cursor = Some(out.chars().count()),
             // Not ours: keep it as written.
-            _ => out.push_str(&rest[open..open + close + 2]),
+            _ => out.push_str(written),
         }
         rest = &after[close + 1..];
     }
     out.push_str(rest);
     let left = cursor.map_or(0, |at| out.chars().count() - at);
     (out, left)
+}
+
+/// `now` in a chrono format, or None when the format is not one (`to_string` would panic on it).
+fn stamp(now: chrono::NaiveDateTime, format: &str) -> Option<String> {
+    use std::fmt::Write;
+    let mut text = String::new();
+    write!(text, "{}", now.format(format)).ok().map(|_| text)
 }
 
 #[cfg(test)]
@@ -128,6 +137,8 @@ mod tests {
         assert_eq!(render("{date:%Y-%m-%d}", now, || None).0, "2026-11-02");
         assert_eq!(render("Hi {cursor}, see {clipboard}", now, || Some("this".into())), ("Hi , see this".into(), 10));
         assert_eq!(render("{name} and {", now, || None).0, "{name} and {");
+        // A format that is not one (a typo, a time zone asked of a local time) stays as written, without a panic.
+        assert_eq!(render("{date:%Q} {time:%H:%M %z} {time:%H}", now, || None).0, "{date:%Q} {time:%H:%M %z} 09");
     }
 
     #[test]

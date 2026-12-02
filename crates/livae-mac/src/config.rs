@@ -42,6 +42,8 @@ pub struct Settings {
     pub currency: String,
     /// Text expansion: typed triggers become their snippet in any app (needs Accessibility).
     pub expansion: bool,
+    /// Look for a new version of Livae by itself.
+    pub updates: bool,
     pub snippets: Vec<Snippet>,
     pub quicklinks: Vec<Quicklink>,
     /// Shortcuts for launcher commands by id ("left-half" = "Hyper+Left").
@@ -107,6 +109,7 @@ impl Default for Settings {
             ignore_apps: c.ignore_apps,
             currency: c.currency,
             expansion: c.expansion,
+            updates: c.updates,
             snippets: c.snippets,
             sound: c.sound,
             quicklinks: c.quicklinks,
@@ -167,7 +170,20 @@ fn stamp() -> Option<SystemTime> {
 }
 
 fn read() -> Option<Settings> {
-    std::fs::read_to_string(file()).ok().and_then(|t| toml::from_str(&t).ok())
+    std::fs::read_to_string(file()).ok().and_then(|t| toml::from_str(t.trim_start_matches('\u{feff}')).ok())
+}
+
+/// The settings file is there and does not parse, so Livae runs on the settings from before, or the defaults: the
+/// menu says so under what needs you (Mateus, 11.11.2026). Checked again only when the file changes.
+pub fn broken() -> bool {
+    thread_local! { static SEEN: Cell<Option<(Option<SystemTime>, bool)>> = const { Cell::new(None) }; }
+    let now = stamp();
+    if let Some((_, bad)) = SEEN.with(|s| s.get()).filter(|(at, _)| *at == now) {
+        return bad;
+    }
+    let bad = std::fs::read_to_string(file()).is_ok_and(|t| !t.trim().is_empty() && read().is_none());
+    SEEN.with(|s| s.set(Some((now, bad))));
+    bad
 }
 
 pub fn get() -> Settings {
@@ -211,6 +227,8 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
         return;
     }
     if let Ok(text) = toml::to_string_pretty(&s) {
+        // A file that did not parse (Livae is running on the settings from before, or the defaults) is kept aside.
+        livae_core::settings::keep_aside(&file(), |t| toml::from_str::<Settings>(t).is_ok());
         let _ = livae_core::write_atomic(&file(), format!("{HEADER}{text}").as_bytes());
         STAMP.with(|st| st.set(stamp()));
     }
@@ -222,6 +240,7 @@ const HEADER: &str = "# Livae settings. Change them in Livae → Settings, or he
 # results: rows the search shows at once (4 to 15); the clipboard panel is the same size.\n\
 # currency: what money answers convert to when none is named (\"RON\", \"USD\"); empty: your region's.\n\
 # expansion + [[snippets]]: type a trigger in any app and it becomes the text; {date} {time} {clipboard} {cursor} fill in.\n\
+# updates: look for a new version on GitHub when Livae starts and every hour; nothing installs without your click.\n\
 # [[quicklinks]]: the keyword, a space and words open the url with {query} replaced (\"gh livae\").\n\
 # [sound]: outputs and inputs = device names, first choice first (Settings, Sound); [[sound.profiles]] = the Equaliser.\n\
 # [hotkeys]: a shortcut for any launcher command, by id: left-half = \"Ctrl+Opt+Left\", lock-screen = \"Hyper+L\".\n\

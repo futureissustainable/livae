@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use livae_core::journal::{self as core, DAY_COLORS, DAY_LABELS, Datelike, DaySummary, NaiveDate};
 use livae_core::settings::Habit;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_METRICS,
     IDWriteTextLayout,
@@ -384,7 +384,7 @@ fn draw_card(c: &mut Canvas, s: &State, day: Option<NaiveDate>) {
 fn load(s: &mut State, year: i32) {
     let path = journal::file();
     s.year = year;
-    s.today = core::now().date();
+    s.today = core::day(core::now());
     s.habits = config::get().journal.habits;
     s.days = core::year(&path, year).into_iter().map(|d| (d.date, d)).collect();
     s.streaks = core::streaks(&path, &s.habits.iter().map(|h| &h.key).collect::<Vec<_>>(), s.today);
@@ -450,8 +450,11 @@ impl Ui {
     }
 }
 fn build() -> Ui {
-    let board = Surface::new(BOARD, None, true);
-    let card = Surface::new(CARD, Some(board.hwnd), false);
+    let mut board = Surface::new(BOARD, None, true);
+    let mut card = Surface::new(CARD, Some(board.hwnd), false);
+    // The Mac's frosted glass: 28 pt corners on the board, 16 pt on the day card.
+    board.look = Some(crate::liquid::Look::new(28.0, crate::liquid::Tint::Frosted));
+    card.look = Some(crate::liquid::Look::new(16.0, crate::liquid::Tint::Frosted));
     unsafe {
         let old = SetWindowLongPtrW(board.hwnd, GWLP_WNDPROC, proc as *const () as isize);
         let _ = ORIGINAL.set(old);
@@ -479,7 +482,7 @@ pub fn show() {
             }
             return;
         }
-        load(&mut u.state, core::now().date().year());
+        load(&mut u.state, core::day(core::now()).year());
         let monitor = glass::monitor_at(glass::cursor());
         u.scale = monitor.scale;
         u.work = monitor.work;
@@ -499,10 +502,11 @@ pub fn show() {
         if !config::offscreen() {
             // Capture the board and card area together before either window is visible.
             let (x, y, h) = (u.x, (u.y - u.px(400.0)).max(monitor.full.top), u.px(height(&u.state) + 800.0));
-            let backdrop = glass::screen_copy(x, y, w, h).map(|p| glass::blurred(&p, x, y, u.scale, glass::DIM));
+            let backdrop = glass::capture_backdrop(x, y, w, h, u.scale);
             u.board.backdrop = backdrop.clone();
             u.card.backdrop = backdrop;
         }
+        u.board.rest = Some(POINT { x: u.x, y: u.y });
         u.board.enter(crate::motion::Family::Bloom);
         u.showing = true;
         unsafe {
@@ -659,7 +663,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             with(|u| {
                 let path = journal::file();
                 let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-                if u.state.stamp != stamp || u.state.today != core::now().date() || u.state.habits != config::get().journal.habits {
+                if u.state.stamp != stamp || u.state.today != core::day(core::now()) || u.state.habits != config::get().journal.habits {
                     let (hover, legend, year) = (u.state.hover, u.state.legend, u.state.year);
                     load(&mut u.state, year);
                     u.state.hover = hover;

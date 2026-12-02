@@ -11,14 +11,16 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, AllocAnyThread, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AllocAnyThread, MainThreadOnly, Message};
+use livae_core::needs::{self, Need};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSEvent, NSEventMask, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask, NSImage,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSData, NSNotification, NSObject, NSObjectProtocol, NSSize, NSString, NSTimer};
+use objc2_foundation::{ns_string, MainThreadMarker, NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
 
 use crate::config::{self, Settings};
+use livae_core::paint;
 
 
 static LAUNCHER_ID: AtomicU32 = AtomicU32::new(0);
@@ -64,9 +66,10 @@ struct Shortcuts {
     pending: Vec<HotKey>,
     suspended: bool,
     status: Retained<NSStatusItem>,
+    /// The mark's dot: what needs you, in its colour (see `livae_core::needs`).
+    dot: Retained<NSView>,
     search: Retained<NSMenuItem>,
     clip: Retained<NSMenuItem>,
-    taken: Retained<NSMenuItem>,
 }
 
 /// Show `shortcut` ("Hyper+V", "Opt+Space") at the right edge of a menu item, the way macOS menus do.
@@ -101,6 +104,19 @@ thread_local! {
     static KEEP: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
     /// Hotkey id to the launcher command it runs (`[hotkeys]` in the settings).
     static COMMANDS: RefCell<HashMap<u32, &'static livae_core::commands::Def>> = RefCell::new(HashMap::new());
+    static NEEDS: RefCell<NeedLines> = const { RefCell::new(NeedLines { items: Vec::new(), line: None, target: None }) };
+}
+
+/// The menu's first lines (what needs you), the hairline under them, and the target of their actions.
+struct NeedLines {
+    items: Vec<Retained<NSMenuItem>>,
+    line: Option<Retained<NSMenuItem>>,
+    target: Option<Retained<AppDelegate>>,
+}
+
+/// What needs you now: one list for the mark's dot and the menu's first lines.
+fn needs_now(shortcut_taken: bool) -> Vec<Need> {
+    needs::needs(crate::breaks::due(), shortcut_taken, config::broken(), crate::journal::waiting_since(), livae_core::update::available().map(|r| r.tag))
 }
 
 fn apply_shortcuts() {
@@ -164,18 +180,117 @@ fn claim_pending() {
         let settings = config::get();
         show_shortcut(&s.search, &settings.launcher);
         show_shortcut(&s.clip, &settings.clipboard);
-        s.taken.setHidden(s.pending.is_empty());
-        let paused = crate::clipboard::paused();
-        // Livae's grid of days, today lit; all nine squares once today's journal is written; ! a shortcut is taken, ⏸ clipboard paused.
-        let done = crate::journal::state() == crate::journal::JournalState::Done;
-        let title = if !s.pending.is_empty() { "!" } else if paused { " ⏸\u{fe0e}" } else { "" };
-        if let Some(button) = s.status.button(MainThreadMarker::new().unwrap()) {
-            button.setImage(Some(&mark_image(done)));
-            button.setTitle(&NSString::from_str(title));
-            let tip = if s.pending.is_empty() { "Livae" } else { "Livae: another app holds one of your shortcuts; retrying" };
-            button.setToolTip(Some(&NSString::from_str(tip)));
+        paint_mark(s);
+    });
+}
+
+/// Redraw the menu-bar mark now (a break warning started or ended).
+pub fn refresh_mark() {
+    SHORTCUTS.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(s) = slot.as_ref()
+        {
+            paint_mark(s);
         }
     });
+}
+
+/// Livae's grid of days, today lit; all nine squares once today's journal is written. What needs you (a break due,
+/// a shortcut another app holds, the journal waiting) shows as a dot in its colour in place of the top-right day;
+/// ⏸ after the mark: clipboard history paused.
+fn paint_mark(s: &Shortcuts) {
+    let Some(button) = s.status.button(MainThreadMarker::new().unwrap()) else { return };
+    let list = needs_now(!s.pending.is_empty());
+    let dot = needs::dot(&list);
+    let done = crate::journal::state() == crate::journal::JournalState::Done;
+    button.setImage(Some(&mark_image(done, dot.is_some())));
+    button.setTitle(if crate::clipboard::paused() { ns_string!(" ⏸\u{fe0e}") } else { ns_string!("") });
+    let tip = match list.first() {
+        Some(Need::ShortcutTaken) => "Livae: another app holds one of your shortcuts; retrying".to_string(),
+        Some(need) => format!("Livae: {}", need.text()),
+        None => "Livae".to_string(),
+    };
+    button.setToolTip(Some(&NSString::from_str(&tip)));
+    s.dot.setHidden(dot.is_none());
+    let (Some(color), Some(cell)) = (dot, button.cell()) else { return };
+    // Where the mark is drawn in the button; the dot sits on the top-right day's place, cut out of the mark.
+    let mark = cell.imageRectForBounds(button.bounds());
+    let side = mark.size.width.min(mark.size.height);
+    let d = side * f64::from(paint::DOT_SIZE);
+    let x = mark.origin.x + mark.size.width * f64::from(paint::DOT_CENTER.0);
+    let down = mark.size.height * f64::from(paint::DOT_CENTER.1);
+    let y = if button.isFlipped() { mark.origin.y + down } else { mark.origin.y + mark.size.height - down };
+    s.dot.setFrame(NSRect::new(NSPoint::new(x - d / 2.0, y - d / 2.0), NSSize::new(d, d)));
+    if let Some(layer) = s.dot.layer() {
+        layer.setBackgroundColor(Some(&crate::ui::rgb(color).CGColor()));
+        layer.setCornerRadius(d / 2.0);
+    }
+}
+
+/// The menu's first lines: each thing that needs you with its icon in its colour (a click deals with it), then a
+/// hairline fading from the edge. Rebuilt each time the menu opens.
+fn refresh_needs() {
+    let Some(menu) = MENU.with(|m| m.borrow().clone()) else { return };
+    let mtm = MainThreadMarker::new().unwrap();
+    let taken = SHORTCUTS.with(|c| c.try_borrow().ok().is_some_and(|s| s.as_ref().is_some_and(|s| !s.pending.is_empty())));
+    let list = needs_now(taken);
+    NEEDS.with(|n| {
+        let NeedLines { items, line, target } = &mut *n.borrow_mut();
+        for old in items.drain(..) {
+            menu.removeItem(&old);
+        }
+        let Some(target) = target.as_ref() else { return };
+        for (i, need) in list.iter().enumerate() {
+            let action = match need {
+                Need::BreakDue => sel!(breakNow:),
+                Need::ShortcutTaken | Need::SettingsBroken => sel!(openSettings:),
+                Need::JournalWaits(_) => sel!(openJournal:),
+                Need::Update(_) => sel!(updateInstall:),
+            };
+            let item = menu_item(mtm, &need.text(), action, "", target);
+            item.setImage(Some(&crate::ui::icon_in(need.icon(), 16.0, need.color())));
+            if *need == Need::ShortcutTaken {
+                item.setSubtitle(Some(ns_string!("Another app uses it; choose another in Settings")));
+            }
+            if *need == Need::SettingsBroken {
+                item.setSubtitle(Some(ns_string!("settings.toml could not be read")));
+            }
+            if let Need::Update(_) = need {
+                // While it installs, the line only says so.
+                let installing = livae_core::update::installing();
+                if installing {
+                    item.setTitle(&NSString::from_str(&livae_core::update::status_line()));
+                    unsafe { item.setAction(None) };
+                } else {
+                    let sub = NSMenu::new(mtm);
+                    sub.addItem(&menu_item(mtm, "Update and Restart", sel!(updateInstall:), "", target));
+                    sub.addItem(&menu_item(mtm, "What\u{2019}s New", sel!(updatePage:), "", target));
+                    sub.addItem(&NSMenuItem::separatorItem(mtm));
+                    sub.addItem(&menu_item(mtm, "Skip This Version", sel!(updateSkip:), "", target));
+                    item.setSubmenu(Some(&sub));
+                }
+            }
+            menu.insertItem_atIndex(&item, i as isize);
+            items.push(item);
+        }
+        if let Some(line) = line {
+            line.setHidden(list.is_empty());
+        }
+    });
+}
+
+/// A menu line drawn by Livae: the group hairline, from the menu's edge fading right, in the menu's text colour.
+fn hairline_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let item = NSMenuItem::new(mtm);
+    let view = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(160.0, 9.0)));
+    view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    let line = crate::ui::hairline(mtm, &NSColor::labelColor());
+    line.setFrame(NSRect::new(NSPoint::new(0.0, 4.0), NSSize::new(160.0, 1.0)));
+    line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    view.addSubview(&line);
+    item.setView(Some(&view));
+    item.setHidden(true);
+    item
 }
 
 /// Called by `config::update` after the settings file is saved.
@@ -208,6 +323,12 @@ define_class!(
     unsafe impl NSObjectProtocol for AppDelegate {}
 
     unsafe impl NSMenuDelegate for AppDelegate {
+        /// The time to change the menu's items: what needs you goes first.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            refresh_needs();
+        }
+
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _menu: &NSMenu) {
             refresh_menu();
@@ -298,6 +419,21 @@ define_class!(
             claim_pending(); // refreshes the menu-bar symbol
         }
 
+        #[unsafe(method(updateInstall:))]
+        fn update_install(&self, _s: Option<&AnyObject>) {
+            crate::update::install();
+        }
+
+        #[unsafe(method(updatePage:))]
+        fn update_page(&self, _s: Option<&AnyObject>) {
+            crate::update::open_page();
+        }
+
+        #[unsafe(method(updateSkip:))]
+        fn update_skip(&self, _s: Option<&AnyObject>) {
+            crate::update::skip();
+        }
+
         #[unsafe(method(quitLivae:))]
         fn quit_livae(&self, _s: Option<&AnyObject>) {
             NSApplication::sharedApplication(MainThreadMarker::from(self)).terminate(None);
@@ -354,6 +490,7 @@ pub fn design_dump(dir: &str) {
             let _ = std::fs::write(format!("{dir}/settings-{pane}.tsv"), crate::inspect::window(&w));
         }
     }
+    refresh_needs();
     refresh_menu();
     if let Some(m) = MENU.with(|m| m.borrow().clone()) {
         let _ = std::fs::write(format!("{dir}/menu.tsv"), crate::inspect::menu(&m));
@@ -378,16 +515,18 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: objc2::runtime::Sel, ke
     item
 }
 
-/// The menu-bar mark (a template image, so it follows the menu bar's light or dark look), made once per state.
-fn mark_image(done: bool) -> Retained<NSImage> {
+/// The menu-bar mark (a template image, so it follows the menu bar's light or dark look), made once per state;
+/// `cut` leaves the top-right day's place empty for the dot.
+fn mark_image(done: bool, cut: bool) -> Retained<NSImage> {
     thread_local! {
-        static MARKS: RefCell<[Option<Retained<NSImage>>; 2]> = const { RefCell::new([None, None]) };
+        static MARKS: RefCell<[Option<Retained<NSImage>>; 4]> = const { RefCell::new([None, None, None, None]) };
     }
     MARKS.with(|m| {
-        m.borrow_mut()[done as usize]
+        m.borrow_mut()[done as usize * 2 + cut as usize]
             .get_or_insert_with(|| {
                 let bytes: &[u8] = if done { include_bytes!("menubar-done.png") } else { include_bytes!("menubar.png") };
-                let img = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes)).expect("menu-bar mark");
+                let bytes = if cut { paint::mark_with_cut(bytes).unwrap_or_else(|| bytes.to_vec()) } else { bytes.to_vec() };
+                let img = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes)).expect("menu-bar mark");
                 img.setSize(NSSize::new(18.0, 18.0));
                 img.setTemplate(true);
                 img
@@ -411,13 +550,26 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     } else {
         status.setVisible(true);
     }
-    // Three groups, plain text, no icons: what you open (most used first), what runs in the background, the app.
-    // A status sits under its item as a subtitle, and only when it says something.
+    let dot = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    dot.setWantsLayer(true);
+    dot.setHidden(true);
+    // It stays with the mark, which sits at the button's left whether or not ⏸ follows it.
+    dot.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxXMargin);
+    if let Some(button) = status.button(mtm) {
+        button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeft);
+        button.addSubview(&dot);
+    }
+    // First what needs you, if anything (see `refresh_needs`), under it a hairline; then three groups, plain text, no
+    // icons: what you open (most used first), what runs in the background, the app. A status sits under its item as
+    // a subtitle, and only when it says something.
     let menu = NSMenu::new(mtm);
-    let taken = item(mtm, "A Shortcut Is Taken", Some(sel!(openSettings:)), delegate);
-    taken.setSubtitle(Some(ns_string!("Another app uses it; choose another in Settings")));
-    taken.setHidden(true);
-    menu.addItem(&taken);
+    let line = hairline_item(mtm);
+    menu.addItem(&line);
+    NEEDS.with(|n| {
+        let mut n = n.borrow_mut();
+        n.line = Some(line);
+        n.target = Some(delegate.retain());
+    });
     let search = item(mtm, "Search", Some(sel!(openLauncher:)), delegate);
     let clip = item(mtm, "Clipboard", Some(sel!(openClipboard:)), delegate);
     menu.addItem(&search);
@@ -466,6 +618,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     crate::clipboard::install(mtm);
     crate::breaks::install(mtm);
     crate::journal::install(mtm);
+    crate::pill::install(mtm);
     // A test copy leaves the real devices alone unless a check asks for them.
     if !test_mode() || std::env::var_os("LIVAE_TEST_SOUND").is_some() {
         crate::sound::install();
@@ -500,7 +653,7 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
         }
     }));
     SHORTCUTS.with(|cell| {
-        *cell.borrow_mut() = Some(Shortcuts { manager, active: Vec::new(), pending: Vec::new(), suspended: test_mode(), status, search, clip, taken })
+        *cell.borrow_mut() = Some(Shortcuts { manager, active: Vec::new(), pending: Vec::new(), suspended: test_mode(), status, dot, search, clip })
     });
     if test_mode() {
         // A test copy is the same bundle, so while it runs, opening Livae.app only activates it (02.11.2026): it quits
@@ -514,11 +667,13 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     }
     livae_core::currency::load_from(&config::support_dir(), !test_mode());
     crate::expand::apply();
+    crate::update::start();
     let retry = RcBlock::new(|_t: NonNull<NSTimer>| {
         config::reload();
         // Accessibility granted since the last tick: text expansion can start.
         crate::expand::apply();
         claim_pending();
+        crate::update::tick();
         crate::welcome::refresh();
         crate::settings::refresh();
     });
@@ -578,8 +733,33 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     if args.iter().any(|a| a == "--year") {
         crate::year::show_test(&args);
     }
-    if let Some(i) = args.iter().position(|a| a == "--journal") {
-        crate::journal::show_test(args.get(i + 1).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from));
+    // `--game <id>` (digits, groups, lexis, pulse, chrono, dial, verdict, trivia) opens the test note too, then that
+    // game in it.
+    let game = args.iter().position(|a| a == "--game").and_then(|i| args.get(i + 1)).and_then(|id| livae_core::games::GameId::from_id(id));
+    let journal = args.iter().position(|a| a == "--journal");
+    if journal.is_some() || game.is_some() {
+        crate::journal::show_test(journal.and_then(|i| args.get(i + 1)).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from));
+    }
+    if let Some(id) = game {
+        crate::journal::show_game_test(id);
+    }
+    // `--snooze-pill [seconds]`: a test copy shows the snooze capsule counting down; a click, or the countdown
+    // running out, opens the test note.
+    if let Some(i) = args.iter().position(|a| a == "--snooze-pill").filter(|_| test_mode()) {
+        crate::pill::show_test(args.get(i + 1).and_then(|s| s.parse().ok()));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--update-notice").filter(|_| test_mode()) {
+        crate::update::show_test(args.get(i + 1).filter(|a| !a.starts_with("--")).map(String::as_str));
+    }
+    if test_mode() && args.iter().any(|a| a == "--update-now") {
+        crate::update::test_now();
+    }
+    if let Some(i) = args.iter().position(|a| a == "--notice").filter(|_| test_mode()) {
+        crate::breaks::show_test_notice(args.get(i + 1).is_some_and(|a| a == "long"));
+    }
+    // `--hud text`: an offscreen test copy shows the confirmation capsule, outside every screen.
+    if let Some(text) = args.iter().position(|a| a == "--hud").and_then(|i| args.get(i + 1)).filter(|_| offscreen()) {
+        crate::hud::show(text, NSPoint::new(crate::ui::OFFSCREEN, crate::ui::OFFSCREEN));
     }
     if let Some(kind) = args.iter().position(|a| a == "--break").and_then(|i| args.get(i + 1)) {
         crate::breaks::show_test_break(kind == "long");

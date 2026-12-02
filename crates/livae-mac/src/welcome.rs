@@ -89,10 +89,10 @@ pub fn refresh() {
 }
 
 fn line(mtm: MainThreadMarker, v: &objc2_app_kit::NSView, y: f64, title: &str, body: &str) {
-    let t = ui::label(mtm, 16.0, TEXT);
-    t.setFont(Some(&crate::font::sans(16.0, unsafe { objc2_app_kit::NSFontWeightMedium })));
+    // The same row style as Settings: the reading size, regular, over a 14 pt secondary line.
+    let t = ui::label(mtm, livae_core::tokens::text::READING.size, TEXT);
     t.setStringValue(&NSString::from_str(title));
-    t.setFrame(NSRect::new(NSPoint::new(PAD, y + 22.0), NSSize::new(250.0, 22.0)));
+    t.setFrame(NSRect::new(NSPoint::new(PAD, y + 21.0), NSSize::new(250.0, 24.0)));
     v.addSubview(&t);
     let b = ui::label(mtm, 14.0, SECONDARY);
     b.setStringValue(&NSString::from_str(body));
@@ -168,7 +168,8 @@ fn build(mtm: MainThreadMarker) {
     y -= 64.0;
     line(mtm, v, y, "Paste into apps", "macOS asks for Accessibility once");
     let allow = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Allow…"), tgt, Some(sel!(allow:)), mtm) };
-    allow.setFrame(NSRect::new(NSPoint::new(W - PAD - 100.0, y + 8.0), NSSize::new(100.0, 28.0)));
+    ui::make_ordinary(&allow);
+    allow.setFrame(NSRect::new(NSPoint::new(W - PAD - 100.0, y + 6.0), NSSize::new(100.0, 32.0)));
     v.addSubview(&allow);
     let allowed = ui::label(mtm, 14.0, SECONDARY);
     allowed.setStringValue(ns_string!("Allowed"));
@@ -179,7 +180,8 @@ fn build(mtm: MainThreadMarker) {
     y -= 64.0;
     line(mtm, v, y, "Search your files", "Desktop, Documents and Downloads");
     let folders = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Allow…"), tgt, Some(sel!(folders:)), mtm) };
-    folders.setFrame(NSRect::new(NSPoint::new(W - PAD - 100.0, y + 8.0), NSSize::new(100.0, 28.0)));
+    ui::make_ordinary(&folders);
+    folders.setFrame(NSRect::new(NSPoint::new(W - PAD - 100.0, y + 6.0), NSSize::new(100.0, 32.0)));
     v.addSubview(&folders);
     let folders_ok = ui::label(mtm, 14.0, SECONDARY);
     folders_ok.setStringValue(ns_string!("Allowed"));
@@ -188,11 +190,14 @@ fn build(mtm: MainThreadMarker) {
     v.addSubview(&folders_ok);
 
     let change = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Change shortcuts…"), tgt, Some(sel!(settings:)), mtm) };
+    ui::make_ordinary(&change);
     change.setFrame(NSRect::new(NSPoint::new(PAD - 6.0, 28.0), NSSize::new(170.0, 32.0)));
     v.addSubview(&change);
     let start = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Start"), tgt, Some(sel!(start:)), mtm) };
     start.setKeyEquivalent(ns_string!("\r"));
     start.setFrame(NSRect::new(NSPoint::new(W - PAD - 110.0, 28.0), NSSize::new(110.0, 32.0)));
+    // The one primary action: the light pill, as everywhere in Livae.
+    ui::make_primary(&start, 10.0);
     v.addSubview(&start);
 
     UI.with(|u| *u.borrow_mut() = Some(Ui { window, allow, allowed, folders, folders_ok, _glass: glass, _target: target }));

@@ -55,6 +55,17 @@ Download the Mac (Apple silicon) and Windows builds from [Releases](https://gith
 - **Windows:** run `livae.exe`. If SmartScreen appears, choose **More info → Run anyway**. Livae starts with Windows
   through a shortcut in your Startup folder.
 
+## Updates
+
+Livae looks for a new version on GitHub when it starts and every hour, and says so once in a small capsule; after that
+it waits in the menu. **Update** downloads it, checks it against the release's SHA-256, tries that it starts, puts it in
+place and restarts. Nothing is installed without your click, and **Skip this version** keeps it quiet until the next one.
+The copy before it stays in `.livae-update` next to Livae. `updates = false` (or the switch in Settings) turns the
+looking off.
+
+On the Mac, macOS asks for the Accessibility permission again after an update, because Livae is not signed with an Apple
+certificate.
+
 ## Settings
 
 Everything is in one file (the Mac also has a Settings window):
@@ -69,6 +80,7 @@ applies within a few seconds.
 ```toml
 currency = "RON"          # what money answers convert to when none is named; empty: your region's
 expansion = true          # text expansion on
+updates = false           # do not look for new versions
 
 [[snippets]]
 trigger = ";sig"
@@ -83,6 +95,9 @@ url = "https://crates.io/search?q={query}"
 left-half = "Ctrl+Opt+Left"
 right-half = "Ctrl+Opt+Right"
 lock-screen = "Hyper+L"
+
+[windows]
+liquid_glass = false      # Windows: frosted glass instead of Liquid Glass (on by default)
 ```
 
 ## Build
@@ -91,17 +106,20 @@ lock-screen = "Hyper+L"
 cargo test -p livae-core
 # macOS (Apple Silicon): builds and installs ~/Applications/Livae.app
 bash scripts/build-mac.sh
-# Windows, natively or cross-compiled from Linux with mingw-w64:
+# Windows, natively or cross-compiled from Linux with mingw-w64 (Rust 1.99 or newer):
 cargo build --release -p livae-win --target x86_64-pc-windows-gnu
 ```
 
 `livae-core` holds the shared logic (search ranking, clipboard history, break scheduler, journal format, settings);
-`livae-mac` (objc2) and `livae-win` (windows-rs, Direct2D) are the native front ends. Design rules: `DESIGN.md`.
+`livae-mac` (objc2) and `livae-win` (windows-rs, Direct2D, wgpu for the glass) are the native front ends. Design
+rules: `DESIGN.md`.
 
 ## Credits
 
 - App discovery and unit-conversion ideas from [RustCast](https://github.com/MystikoLab/rustcast) (MIT, see
   `THIRD_PARTY_RUSTCAST_LICENSE.md`).
+- Icons from [Lucide](https://lucide.dev) (ISC, see `THIRD_PARTY_LUCIDE_LICENSE.md`).
+- Liquid Glass on Windows drawn with [liquid-rust](https://github.com/al1h3n/liquid-rust) (MIT or Apache-2.0).
 - Livae Sans, the app's typeface (SIL Open Font License, `assets/fonts/OFL.txt`), is a modified version of Host Grotesk,
   Geist, Schibsted Grotesk, Inter Tight, Archivo and Funnel Sans, all under the same licence.
 

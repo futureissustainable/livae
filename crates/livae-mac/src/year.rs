@@ -33,10 +33,12 @@ use crate::ui::{self, SECONDARY, TERTIARY, TEXT};
 const PAD_X: f64 = 34.0;
 const PAD_Y: f64 = 28.0;
 const RADIUS: f64 = 28.0;
-const CELL: f64 = 12.0;
-/// 12 pt squares, 5 pt apart, so neighbouring habit rings never touch.
-const PITCH: f64 = 17.0;
-const CELL_RADIUS: f64 = 2.6;
+const CELL: f64 = 18.0;
+/// 18 pt squares on 24 pt centres: each day a 24 pt pointer target (DESIGN.md 4), its fill mark easy to read.
+const PITCH: f64 = 24.0;
+const CELL_RADIUS: f64 = 3.5;
+/// A day with no entry: its dot's white.
+const NO_ENTRY: f64 = 0.16;
 /// The grid starts after the weekday letters and under the month names.
 const GRID_X: f64 = 26.0;
 const GRID_Y: f64 = 26.0;
@@ -49,7 +51,10 @@ const HOVER_OUT: f64 = 3.5;
 const HEADER_H: f64 = 28.0;
 const HEADER_GAP: f64 = 22.0;
 const FOOTER_GAP: f64 = 18.0;
-const FOOTER_H: f64 = 20.0;
+/// Two footer lines: the legend (what a day's square means), then the current streaks (runs), 14 pt apart.
+const FOOTER_H: f64 = 56.0;
+const LEGEND_MID: f64 = GRID_H + FOOTER_GAP + 10.0;
+const STREAKS_MID: f64 = LEGEND_MID + 34.0;
 const BOARD_H: f64 = GRID_H + FOOTER_GAP + FOOTER_H;
 const W: f64 = 2.0 * PAD_X + GRID_W;
 const H: f64 = 2.0 * PAD_Y + HEADER_H + HEADER_GAP + BOARD_H;
@@ -351,6 +356,46 @@ fn habit_done(day: &DaySummary, key: &str) -> bool {
 }
 
 /// The day's group in the current tab; days still to come have none.
+/// A day with no entry, or still to come: a 4 pt dot in both tabs; a recorded day is a full square.
+fn mood_side(g: Option<Group>) -> f64 {
+    match g {
+        Some(Group::Rating(_)) => CELL,
+        _ => 6.0,
+    }
+}
+
+/// Mood's second cue beside its colour (never colour alone): how full the square is. Bad is a ring (a 13 pt hole),
+/// each better day closes it by 3 pt (Great keeps a 4 pt dot), Perfect is solid; the legend shows the same.
+fn mood_hole(g: Option<Group>) -> f64 {
+    match g {
+        Some(Group::Rating(r)) => [13.0, 10.0, 7.0, 4.0, 0.0][r.min(4)],
+        _ => 0.0,
+    }
+}
+
+/// Streak's second cue beside brightness: a recorded day with no habit done is a 3 pt ring (a 12 pt hole), each
+/// habit done closes it, all done is solid.
+fn streak_hole(done: usize, total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    (12.0 * (1.0 - done.min(total) as f64 / total as f64) * 2.0).round() / 2.0
+}
+
+/// Punch `mood_hole` out of a filled mood square (drawn in the panel's black, so the glass stays behind it).
+fn punch(cell: NSRect, hole: f64) {
+    if hole > 0.0 {
+        let inset = (cell.size.width - hole) / 2.0;
+        fill_round(rect(cell.origin.x + inset, cell.origin.y + inset, hole, hole), (hole / 4.0).max(1.0), &ui::rgb(dark::CANVAS));
+    }
+}
+
+/// The square for a day or a legend item: `side` points, centred in the cell at `o`, corners in proportion.
+fn cell_rect(o: NSPoint, side: f64) -> (NSRect, f64) {
+    let inset = ((CELL - side) / 2.0).max(0.0);
+    (rect(o.x + inset, o.y + inset, side, side), (CELL_RADIUS * side / CELL).max(1.5))
+}
+
 fn group_of(s: &State, d: NaiveDate) -> Option<Group> {
     if d > s.today {
         return None;
@@ -408,11 +453,11 @@ fn legend_layout(s: &State) -> Vec<(NSRect, Group, Retained<NSColor>, String)> {
             for (i, label) in DAY_LABELS.iter().enumerate() {
                 items.push((Group::Rating(i), day_color(i), label.to_string()));
             }
-            items.push((Group::NoEntry, ui::white(0.07), "No entry".into()));
+            items.push((Group::NoEntry, ui::white(NO_ENTRY), "No entry".into()));
         }
         Tab::Streak => {
             let n = s.habits.len();
-            items.push((Group::Habits(0), ui::white(0.07), "None".into()));
+            items.push((Group::Habits(0), ui::white(0.30), "None".into()));
             for done in 1..=n {
                 let label = match (done, n) {
                     (1, 1) => "Done".to_string(),
@@ -423,17 +468,17 @@ fn legend_layout(s: &State) -> Vec<(NSRect, Group, Retained<NSColor>, String)> {
                 };
                 items.push((Group::Habits(done), ui::white(streak_alpha(done, n).unwrap_or(1.0)), label));
             }
+            items.push((Group::NoEntry, ui::white(NO_ENTRY), "No entry".into()));
         }
     }
-    let small = font(12.0, false);
-    let bold = font(12.0, true);
-    let mid = GRID_H + FOOTER_GAP + FOOTER_H / 2.0;
-    let focus = focus(s);
+    // Each slot keeps room for its count ("Great  39 days"), so pointing at a group never moves its neighbours.
+    let bold = font(14.0, true);
+    let mid = LEGEND_MID;
     let mut x = 0.0;
     let mut out = Vec::new();
     for (g, color, label) in items {
-        let text = if focus == Some(g) { format!("{label}  {}", days_label(count(s, g))) } else { label.clone() };
-        let w = CELL + 6.0 + styled(&text, if focus == Some(g) { &bold } else { &small }, &ui::rgb(TEXT), None).size().width.ceil();
+        let widest = format!("{label}  {}", days_label(count(s, g)));
+        let w = CELL + 6.0 + styled(&widest, &bold, &ui::rgb(TEXT), None).size().width.ceil();
         out.push((rect(x, mid - 10.0, w, 20.0), g, color, label));
         x += w + 14.0;
     }
@@ -446,15 +491,16 @@ fn cell_color(s: &State, d: NaiveDate) -> Retained<NSColor> {
     if d > s.today {
         return ui::white(0.03);
     }
-    let Some(day) = s.days.get(&d) else { return ui::white(0.07) };
+    // No entry: a dot, bright enough to see; a recorded day with no habit done: a dim full square.
+    let Some(day) = s.days.get(&d) else { return ui::white(NO_ENTRY) };
     match s.tab {
         Tab::Mood => match day.rating.filter(|r| *r < DAY_COLORS.len()) {
             Some(r) => day_color(r),
-            None => ui::white(0.07),
+            None => ui::white(NO_ENTRY),
         },
         Tab::Streak => {
             let (done, total) = habits_done(s, day);
-            ui::white(streak_alpha(done, total).unwrap_or(0.07))
+            ui::white(streak_alpha(done, total).unwrap_or(0.30))
         }
     }
 }
@@ -484,37 +530,49 @@ fn days_label(n: u32) -> String {
 }
 
 fn draw_board(s: &State) {
-    let small = font(12.0, false);
-    let tertiary = ui::rgb(TERTIARY);
+    // Months and weekday letters at 14 pt in the text colour.
+    let small = font(14.0, false);
+    let text = ui::rgb(TEXT);
     for (m, name) in MONTHS.iter().enumerate() {
         if let Some(first) = NaiveDate::from_ymd_opt(s.year, m as u32 + 1, 1) {
-            text_at(&styled(name, &small, &tertiary, None), cell_origin(first).x, 10.0);
+            text_at(&styled(name, &small, &text, None), cell_origin(first).x, 10.0);
         }
     }
-    let letter = font(12.0, true);
     let secondary = ui::rgb(SECONDARY);
     for (k, l) in LETTERS.iter().enumerate() {
-        text_at(&styled(l, &letter, &secondary, None), 0.0, GRID_Y + k as f64 * PITCH + CELL / 2.0);
+        text_at(&styled(l, &small, &text, None), 0.0, GRID_Y + k as f64 * PITCH + CELL / 2.0);
     }
     let focus = focus(s);
     let mut d = jan1(s.year);
     while d.year() == s.year {
         let o = cell_origin(d);
         let r = rect(o.x, o.y, CELL, CELL);
+        let (cell, radius) = match (s.tab, group_of(s, d)) {
+            (Tab::Mood, g) => cell_rect(o, mood_side(g)),
+            // Streak: a recorded day is a full square (its brightness is the count); no entry is the same dot as Mood's.
+            (Tab::Streak, None | Some(Group::NoEntry)) => cell_rect(o, mood_side(None)),
+            (Tab::Streak, _) => (r, CELL_RADIUS),
+        };
         let color = cell_color(s, d);
         // Lit days keep their colour; the rest fade (Mood keeps a hint of its hue, Streak drops to near black,
         // since brightness is its only signal). Lit empty days are raised so they stand out too.
         let color = match focus {
             Some(g) if d <= s.today && group_of(s, d) != Some(g) => match s.tab {
                 Tab::Mood => color.colorWithAlphaComponent(color.alphaComponent() * 0.22),
-                Tab::Streak => ui::white(0.04),
+                // Dimmed, never below a recorded day's floor: still apart from the days with no entry.
+                Tab::Streak => ui::white((color.alphaComponent() * 0.25).max(0.08)),
             },
-            Some(Group::NoEntry | Group::Habits(0)) if d <= s.today => ui::white(0.22),
+            Some(Group::NoEntry | Group::Habits(0)) if d <= s.today => ui::white(0.60),
             _ => color,
         };
-        fill_round(r, CELL_RADIUS, &color);
+        fill_round(cell, radius, &color);
+        match (s.tab, group_of(s, d)) {
+            (Tab::Mood, g) => punch(cell, mood_hole(g)),
+            (Tab::Streak, Some(Group::Habits(done))) => punch(cell, streak_hole(done, s.habits.len())),
+            _ => {}
+        }
         if d == s.today {
-            dashed_round(outset(r, -0.5), 2.4, &ui::white(0.6));
+            dashed_round(outset(r, -0.5), CELL_RADIUS - 0.2, &ui::white(0.6));
         }
         if s.hover == Some(d) {
             stroke_round(outset(r, HOVER_OUT), RING_RADIUS + 2.0, 1.5, &ui::rgb(TEXT));
@@ -525,27 +583,46 @@ fn draw_board(s: &State) {
         }
     }
 
-    // Footer: the legend on the left, each habit's streak on the right.
-    let mid = GRID_H + FOOTER_GAP + FOOTER_H / 2.0;
+    // Footer: the legend on its line under the grid; the current streaks on the next line.
+    let mid = LEGEND_MID;
     for (r, g, color, label) in legend_layout(s) {
         let on = focus == Some(g);
-        fill_round(rect(r.origin.x, mid - 6.0, CELL, CELL), CELL_RADIUS, &color);
+        let at = NSPoint::new(r.origin.x, mid - CELL / 2.0);
+        let (mark, radius) = match (s.tab, g) {
+            (_, Group::NoEntry) => cell_rect(at, mood_side(None)),
+            (Tab::Mood, g) => cell_rect(at, mood_side(Some(g))),
+            (Tab::Streak, _) => (rect(at.x, at.y, CELL, CELL), CELL_RADIUS),
+        };
+        fill_round(mark, radius, &color);
+        match (s.tab, g) {
+            (Tab::Mood, g) => punch(mark, mood_hole(Some(g))),
+            (Tab::Streak, Group::Habits(done)) => punch(mark, streak_hole(done, s.habits.len())),
+            _ => {}
+        }
         let text = if on { format!("{label}  {}", days_label(count(s, g))) } else { label };
-        let f = if on { font(12.0, true) } else { small.clone() };
-        let style = styled(&text, &f, &ui::rgb(if on { TEXT } else { TERTIARY }), None);
+        let f = if on { font(14.0, true) } else { small.clone() };
+        let style = styled(&text, &f, &ui::rgb(TEXT), None);
         text_at(&style, r.origin.x + CELL + 6.0, mid);
     }
     let shown: Vec<&Habit> = s.habits.iter().collect();
     let (body, strong) = (font(14.0, false), font(14.0, true));
-    let mut right = GRID_W;
-    for h in shown.iter().rev() {
-        let n = s.streaks.iter().find(|(k, _)| *k == h.key).map_or(0, |(_, n)| *n);
-        let value = styled(&format!("{n}-day streak"), &strong, &ui::rgb(if n == 0 { TERTIARY } else { TEXT }), None);
-        let label = styled(&h.label, &body, &secondary, None);
-        let (vw, lw) = (value.size().width.ceil(), label.size().width.ceil());
-        text_at(&value, right - vw, mid);
-        text_at(&label, right - vw - 8.0 - lw, mid);
-        right -= vw + 8.0 + lw + 24.0;
+    if !shown.is_empty() {
+        // "Current streaks", then each habit's name and its run in a quiet chip: 8 pt inside a pair, 24 pt between.
+        let mid = STREAKS_MID;
+        let head = styled("Current streaks", &strong, &ui::rgb(TEXT), None);
+        text_at(&head, 0.0, mid);
+        let mut x = head.size().width.ceil() + 24.0;
+        for h in &shown {
+            let n = s.streaks.iter().find(|(k, _)| *k == h.key).map_or(0, |(_, n)| *n);
+            let value = if n == 0 { styled("No streak", &body, &secondary, None) } else { styled(&format!("{n}-day streak"), &strong, &ui::rgb(TEXT), None) };
+            let label = styled(&h.label, &body, &secondary, None);
+            let (vw, lw) = (value.size().width.ceil(), label.size().width.ceil());
+            text_at(&label, x, mid);
+            let chip = vw + 16.0;
+            fill_round(rect(x + lw + 8.0, mid - 11.0, chip, 22.0), 11.0, &ui::white(0.10));
+            text_at(&value, x + lw + 16.0, mid);
+            x += lw + 8.0 + chip + 24.0;
+        }
     }
 }
 
@@ -566,12 +643,12 @@ fn note_height(note: &NSAttributedString) -> f64 {
 
 /// One check per habit, wrapping inside the card: (line, x, done, label).
 fn card_habits(s: &State, day: &DaySummary) -> Vec<(bool, Retained<NSAttributedString>, Option<Retained<NSAttributedString>>)> {
-    let label_font = font(13.0, false);
+    let label_font = font(14.0, false);
     s.habits
         .iter()
         .map(|h| {
             let done = habit_done(day, &h.key);
-            let label = styled(&h.label, &label_font, &ui::rgb(if done { TEXT } else { TERTIARY }), None);
+            let label = styled(&h.label, &label_font, &ui::rgb(if done { TEXT } else { SECONDARY }), None);
             // A done habit shows its run on that day, right-aligned ("3-day streak").
             let run = done.then(|| styled(&format!("{}-day streak", streak_at(s, &h.key, day.date)), &label_font, &ui::rgb(SECONDARY), None));
             (done, label, run)
@@ -599,7 +676,7 @@ fn draw_card(s: &State) {
     let mid = CARD_Y + 10.0;
     text_at(&styled(&d.format("%a %d.%m.%Y").to_string(), &font(14.0, true), &ui::rgb(TEXT), None), CARD_X, mid);
     let Some(day) = s.days.get(&d) else {
-        let none = styled("No entry", &font(14.0, false), &ui::rgb(TERTIARY), None);
+        let none = styled("No entry", &font(14.0, false), &ui::rgb(SECONDARY), None);
         text_at(&none, CARD_X + inner - none.size().width.ceil(), mid);
         return;
     };
@@ -623,10 +700,13 @@ fn draw_card(s: &State) {
     for (line, (done, label, run)) in card_habits(s, day).into_iter().enumerate() {
         let top = y + line as f64 * 22.0;
         let b = rect(CARD_X, top + 2.0, 12.0, 12.0);
+        // The journal's own marks: a check for Yes, a cross for No.
         if done {
             fill_round(b, 3.0, &ui::rgb(TEXT));
+            ui::check(b, &ui::rgb(dark::CANVAS), true);
         } else {
-            stroke_round(rect(b.origin.x + 0.75, b.origin.y + 0.75, 10.5, 10.5), 2.5, 1.5, &ui::rgb(TERTIARY));
+            stroke_round(rect(b.origin.x + 0.75, b.origin.y + 0.75, 10.5, 10.5), 2.5, 1.5, &ui::rgb(dark::CONTROL_LINE));
+            ui::cross(b, &ui::rgb(SECONDARY));
         }
         text_at(&label, CARD_X + 19.0, top + 8.0);
         if let Some(run) = run {
@@ -640,7 +720,7 @@ fn load(year: i32) {
     let path = crate::journal::file();
     let habits = config::get().journal.habits;
     let keys: Vec<String> = habits.iter().map(|h| h.key.clone()).collect();
-    let today = core::now().date();
+    let today = core::day(core::now());
     let days = core::year(&path, year).into_iter().map(|d| (d.date, d)).collect();
     let streaks = core::streaks(&path, &keys, today);
     STATE.with(|s| {
@@ -895,7 +975,7 @@ fn visible() -> bool {
 /// Open on the current year, centred on the screen with the pointer.
 pub fn show() {
     let mtm = MainThreadMarker::new().unwrap();
-    load(core::now().date().year());
+    load(core::day(core::now()).year());
     if UI.with(|u| u.borrow().is_none()) {
         let built = build(mtm);
         UI.with(|u| *u.borrow_mut() = Some(built));
@@ -913,6 +993,7 @@ pub fn show() {
         let y = vf.origin.y + ((vf.size.height - H) / 2.0).max(0.0);
         u.window.setFrame_display(rect(x.round(), y.round(), W, H), true);
         ui::present(&u.window);
+        ui::test_backdrop(&u.window);
         crate::motion::show(&u.window, crate::motion::Kind::Bloom);
     });
     // A menu-bar app must come forward, or the window gives up the keyboard at once and closes.

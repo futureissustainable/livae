@@ -80,7 +80,9 @@ impl Entry {
             Some(d) if d < DAY_LABELS.len() => format!("{} {}", DAY_EMOJIS[d], DAY_LABELS[d]),
             _ => "—".to_string(),
         };
-        let mut lines = vec![format!("Day: {day}"), self.note.trim().to_string()];
+        // A note line that reads as a day's header ("## 2026-11-12") gets a backslash, so it stays in its note.
+        let note: Vec<String> = self.note.trim().split('\n').map(|l| if entry_date(l).is_some() { format!("\\{l}") } else { l.to_string() }).collect();
+        let mut lines = vec![format!("Day: {day}"), note.join("\n")];
         let legacy = (!self.legacy_exercise.is_empty()).then(|| format!("Exercise notes: {}", self.legacy_exercise));
         for (key, answer) in &self.habits {
             let answer = match answer {
@@ -184,6 +186,14 @@ impl Draft {
         }
     }
 
+    /// A press on the habit's Yes or No.
+    pub fn set(&mut self, key: &str, value: bool) {
+        match self.answers.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = Some(value),
+            None => self.answers.push((key.to_string(), Some(value))),
+        }
+    }
+
     pub fn add_habit(&mut self, key: &str) {
         self.answers.push((key.to_string(), None));
     }
@@ -255,9 +265,11 @@ fn date_key(date: NaiveDate) -> String {
     date.format("%Y-%m-%d").to_string()
 }
 
+/// The file's text with Unix line ends: a file saved with Windows line ends (CRLF) reads the same, and is written
+/// back with Unix ones.
 fn read(path: &Path) -> io::Result<String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
+        Ok(s) => Ok(if s.contains('\r') { s.replace("\r\n", "\n") } else { s }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(e) => Err(e),
     }
@@ -268,23 +280,26 @@ fn body_lines(content: &str, date: NaiveDate) -> Option<Vec<&str>> {
     let prefix = format!("## {}", date_key(date));
     let lines: Vec<&str> = content.split('\n').collect();
     let i = lines.iter().position(|l| l.starts_with(&prefix))?;
-    Some(lines[i + 1..].iter().take_while(|l| !l.starts_with("## ")).copied().collect())
+    Some(lines[i + 1..].iter().take_while(|l| entry_date(l).is_none()).copied().collect())
+}
+
+/// The day a line starts an entry for: "## 2026-10-31 - 20:05". Any other "## " line (a heading typed in a note)
+/// belongs to the entry it is in.
+fn entry_date(line: &str) -> Option<NaiveDate> {
+    let mut ymd = line.strip_prefix("## ")?.get(..10)?.split('-').map(|p| p.parse::<u32>().ok());
+    match (ymd.next().flatten(), ymd.next().flatten(), ymd.next().flatten()) {
+        (Some(y), Some(m), Some(d)) => NaiveDate::from_ymd_opt(y as i32, m, d),
+        _ => None,
+    }
 }
 
 /// Every dated entry, newest first as in the file.
 fn entries(content: &str) -> Vec<(NaiveDate, Vec<&str>)> {
     let mut out: Vec<(NaiveDate, Vec<&str>)> = Vec::new();
-    let mut open = false;
     for line in content.split('\n') {
-        if let Some(rest) = line.strip_prefix("## ") {
-            let mut ymd = rest.get(..10).unwrap_or("").split('-').map(|p| p.parse::<u32>().ok());
-            let date = match (ymd.next().flatten(), ymd.next().flatten(), ymd.next().flatten()) {
-                (Some(y), Some(m), Some(d)) => NaiveDate::from_ymd_opt(y as i32, m, d),
-                _ => None,
-            };
-            open = date.is_some();
-            out.extend(date.map(|d| (d, Vec::new())));
-        } else if open && let Some((_, body)) = out.last_mut() {
+        if let Some(date) = entry_date(line) {
+            out.push((date, Vec::new()));
+        } else if let Some((_, body)) = out.last_mut() {
             body.push(line);
         }
     }
@@ -336,7 +351,8 @@ fn parse_body(body: &[&str]) -> Entry {
         end -= 1;
     }
     e.habits.reverse();
-    e.note = lines[start..end].join("\n").trim().to_string();
+    let note: Vec<&str> = lines[start..end].iter().map(|l| l.strip_prefix('\\').filter(|rest| entry_date(rest).is_some()).unwrap_or(l)).collect();
+    e.note = note.join("\n").trim().to_string();
     e
 }
 
@@ -419,7 +435,7 @@ pub fn year(path: &Path, year: i32) -> Vec<DaySummary> {
         .collect()
 }
 
-/// Create the entry for `now`'s date (prepended, newest on top) or replace its body if it exists.
+/// Create the entry for `now`'s journal day (see `day`; prepended, newest on top) or replace its body if it exists.
 /// On replace the original header line (time and snooze tag) is kept. Writes atomically.
 pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -429,10 +445,10 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
     let content = read(path)?;
     let (header, rest) = split_header(&content);
     let lines: Vec<&str> = rest.split('\n').collect();
-    let prefix = format!("## {}", date_key(now.date()));
+    let prefix = format!("## {}", date_key(day(now)));
 
     let out = if let Some(i) = lines.iter().position(|l| l.starts_with(&prefix)) {
-        let end = lines[i + 1..].iter().position(|l| l.starts_with("## ")).map_or(lines.len(), |j| i + 1 + j);
+        let end = lines[i + 1..].iter().position(|l| entry_date(l).is_some()).map_or(lines.len(), |j| i + 1 + j);
         let mut out: Vec<&str> = lines[..=i].to_vec();
         out.extend(body.split('\n'));
         if end < lines.len() {
@@ -442,7 +458,7 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
         format!("{header}\n\n{}\n", out.join("\n").trim_matches(is_newline))
     } else {
         let tag = if snoozes > 0 { format!("   (snoozed {snoozes}×)") } else { String::new() };
-        let block = format!("## {} - {}{tag}\n{body}\n", date_key(now.date()), now.format("%H:%M"));
+        let block = format!("## {} - {}{tag}\n{body}\n", date_key(day(now)), now.format("%H:%M"));
         let existing = rest.trim_matches(is_newline);
         if existing.is_empty() { format!("{header}\n\n{block}") } else { format!("{header}\n\n{block}\n{existing}\n") }
     };
@@ -455,6 +471,15 @@ pub fn save(path: &Path, entry: &Entry, snoozes: u32, now: NaiveDateTime) -> io:
 /// Local wall-clock time.
 pub fn now() -> NaiveDateTime {
     chrono::Local::now().naive_local()
+}
+
+/// A journal day ends at 04:00, not at midnight: a note written at 00:40 belongs to the evening before, and that
+/// evening's prompt stays due until then (Mateus, 11.11.2026).
+pub const DAY_ENDS_HOUR: u32 = 4;
+
+/// The journal day `now` belongs to.
+pub fn day(now: NaiveDateTime) -> NaiveDate {
+    (now - TimeDelta::hours(DAY_ENDS_HOUR.into())).date()
 }
 
 /// "Saturday, 31.10.2026".
@@ -496,15 +521,67 @@ impl Schedule {
         day.and_time(self.at)
     }
 
+    /// Since when today's note has been waiting: past the hour and not written (the menu's "Journal waits since 20:00").
+    pub fn waiting_since(&self, now: NaiveDateTime, done: bool) -> Option<NaiveTime> {
+        (!done && now >= self.target(day(now))).then_some(self.at)
+    }
+
     /// The mode of a prompt opened at `now`.
     pub fn mode(&self, now: NaiveDateTime, done: bool) -> Mode {
         if done {
             Mode::Edit
-        } else if now >= self.target(now.date()) {
+        } else if now >= self.target(day(now)) {
             Mode::Due
         } else {
             Mode::Early
         }
+    }
+}
+
+/// A countdown as the capsule shows it: 892 as "14:52", 59 as "00:59"; never below "00:00".
+pub fn minutes_seconds(seconds: i64) -> String {
+    let s = seconds.max(0);
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// A test copy's own countdown (`--snooze-pill`) as the capsule shows it: `ms_left` in whole seconds, a part of a
+/// second counting as one, and whether that is the last minute. None once it has run out.
+pub fn test_countdown(ms_left: i64) -> Option<(i64, bool)> {
+    let left = (ms_left + 999).div_euclid(1000);
+    (left > 0).then_some((left, left < 60))
+}
+
+/// What brings the note back when the capsule's countdown runs out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillEnd {
+    /// The journal's own snooze: the usual check, which asks again while the note is due.
+    Check,
+    /// A test copy's countdown: the test note, whatever the hour (the usual check stays silent outside the
+    /// journal's hour, and a test must show the note come back).
+    TestNote,
+}
+
+/// What the snooze capsule does on one of its ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillStep {
+    /// Show the time left (or go on showing it).
+    Show { seconds: i64, last_minute: bool },
+    /// Go away while the countdown goes on: something is in the way (Focus, a break, an app in full screen).
+    Hide,
+    /// The countdown ran out with the capsule on screen: it goes, and the note comes back at once.
+    Ended(PillEnd),
+    /// Nothing to show and nothing on screen.
+    Rest,
+}
+
+/// The capsule's next step. `left` is the countdown now (a test copy's own while it has one, `test`, else the
+/// journal's snooze), `quiet` that the capsule must stay away, `showing` that it is on screen.
+pub fn pill_step(left: Option<(i64, bool)>, test: bool, quiet: bool, showing: bool) -> PillStep {
+    match left {
+        Some((seconds, last_minute)) if !quiet => PillStep::Show { seconds, last_minute },
+        Some(_) if showing => PillStep::Hide,
+        None if showing => PillStep::Ended(if test { PillEnd::TestNote } else { PillEnd::Check }),
+        _ => PillStep::Rest,
     }
 }
 
@@ -520,13 +597,13 @@ pub struct Tracker {
 impl Tracker {
     /// The prompt should open by itself: past the hour, not snoozed, today not done.
     pub fn due(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> bool {
-        !done && now >= s.target(now.date()) && self.until.is_none_or(|u| now >= u)
+        !done && now >= s.target(day(now)) && self.until.is_none_or(|u| now >= u)
     }
 
     pub fn snooze(&mut self, s: &Schedule, now: NaiveDateTime) {
-        if self.day != Some(now.date()) {
+        if self.day != Some(day(now)) {
             self.snoozes = 0;
-            self.day = Some(now.date());
+            self.day = Some(day(now));
         }
         self.snoozes += 1;
         self.until = Some(now + s.snooze);
@@ -534,7 +611,7 @@ impl Tracker {
 
     /// An early prompt was closed: quiet until the hour.
     pub fn close(&mut self, s: &Schedule, now: NaiveDateTime) {
-        self.until = Some(s.target(now.date()));
+        self.until = Some(s.target(day(now)));
     }
 
     pub fn saved(&mut self) {
@@ -543,7 +620,28 @@ impl Tracker {
 
     /// Snoozes to write in a new entry's header ("(snoozed 2×)").
     pub fn snoozes(&self, now: NaiveDateTime) -> u32 {
-        if self.day == Some(now.date()) { self.snoozes } else { 0 }
+        if self.day == Some(day(now)) { self.snoozes } else { 0 }
+    }
+
+    /// The snoozed prompt was opened before its time (a click on the countdown capsule): nothing counts down any
+    /// more. The snoozes already counted stay, for the entry's header.
+    pub fn wake(&mut self) {
+        self.until = None;
+    }
+
+    /// Seconds until a snoozed prompt comes back by itself: only past the hour, while snoozed and today not
+    /// written. None before the hour (an early prompt that was closed waits for the hour, it is not snoozed), once
+    /// the snooze has run out, after `wake`, and once today is done.
+    pub fn countdown(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> Option<i64> {
+        let until = self.until.filter(|u| !done && now >= s.target(day(now)) && now < *u)?;
+        // Whole seconds, rounded up: 14:59.2 left still reads 15:00, and the last second reads 00:01.
+        let ms = (until - now).num_milliseconds();
+        Some((ms + 999).div_euclid(1000))
+    }
+
+    /// The countdown's last minute (under 60 seconds left): the capsule turns amber.
+    pub fn final_minute(&self, s: &Schedule, now: NaiveDateTime, done: bool) -> bool {
+        self.countdown(s, now, done).is_some_and(|left| left < 60)
     }
 
     /// One line for the menu.
@@ -551,8 +649,8 @@ impl Tracker {
         let hm = |t: NaiveDateTime| t.format("%H:%M").to_string();
         if done {
             "Done today".into()
-        } else if now < s.target(now.date()) {
-            format!("Opens at {}", hm(s.target(now.date())))
+        } else if now < s.target(day(now)) {
+            format!("Opens at {}", hm(s.target(day(now))))
         } else if let Some(u) = self.until.filter(|u| now < *u) {
             format!("Snoozed until {}", hm(u))
         } else {
@@ -565,6 +663,37 @@ impl Tracker {
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    #[test]
+    fn windows_line_ends_read_like_unix_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Journal.md");
+        let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
+        let note = "x".repeat(MIN_CHARS);
+        fs::write(&path, format!("# Daily Learnings\r\n\r\n## 2026-11-11 - 20:05\r\nDay: 🟢 Great\r\n{note}\r\nExercise: Yes\r\n")).unwrap();
+        let e = parse(&path, date).unwrap().unwrap();
+        assert_eq!((e.day, e.note.as_str(), e.habit(EXERCISE)), (Some(3), note.as_str(), Some(true)));
+        save(&path, &e, 0, date.and_hms_opt(21, 0, 0).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("# Daily Learnings\n\n## 2026-11-11 - 20:05\nDay: 🟢 Great\n{note}\nExercise: Yes\n"));
+    }
+
+    #[test]
+    fn a_heading_typed_in_a_note_stays_in_its_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Journal.md");
+        let date = NaiveDate::from_ymd_opt(2026, 11, 11).unwrap();
+        // A plain heading is written as typed; a line that reads as a day's header is escaped in the file only.
+        let note = "## Plan\n## 2026-11-12 - dentist\n".to_string() + &"x".repeat(MIN_CHARS);
+        let e = Entry { day: Some(1), note: note.clone(), ..Entry::default() };
+        save(&path, &e, 0, date.and_hms_opt(20, 0, 0).unwrap()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\n## Plan\n\\## 2026-11-12 - dentist\n"), "{text}");
+        assert_eq!(parse(&path, date).unwrap().unwrap().note, note);
+        assert_eq!(year(&path, 2026).len(), 1);
+        // Saving the day again swaps the whole body.
+        save(&path, &e, 0, date.and_hms_opt(21, 0, 0).unwrap()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
 
     #[test]
     fn draft_keeps_answers_until_a_new_day_or_save() {
@@ -616,6 +745,43 @@ mod tests {
     fn at(d: u32, h: u32, m: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 10, d).unwrap().and_hms_opt(h, m, 0).unwrap()
     }
+    /// Mateus, 11.11.2026: a note written after midnight belongs to the evening before, until 04:00.
+    #[test]
+    fn a_journal_day_ends_at_four_in_the_morning() {
+        assert_eq!(super::day(at(11, 23, 59)), at(11, 12, 0).date());
+        assert_eq!(super::day(at(12, 0, 40)), at(11, 12, 0).date());
+        assert_eq!(super::day(at(12, 3, 59)), at(11, 12, 0).date());
+        assert_eq!(super::day(at(12, 4, 0)), at(12, 12, 0).date());
+    }
+
+    #[test]
+    fn a_note_saved_after_midnight_is_filed_under_the_evening_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j.md");
+        save(&p, &entry("written late, long enough to count as a real note for the evening that just ended, yes"), 0, at(12, 0, 40)).unwrap();
+        assert!(has_entry(&p, at(11, 12, 0).date()).unwrap(), "the evening before is done");
+        assert!(!has_entry(&p, at(12, 12, 0).date()).unwrap(), "the new day is not");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("## 2026-10-11 - 00:40"), "the header keeps the real time");
+        // The evening's own entry, written at 21:00, is edited by a late save, never doubled.
+        save(&p, &entry("the same evening again, edited after midnight, and still long enough to count as a note, yes"), 0, at(12, 1, 10)).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches("## 2026-10-").count(), 1);
+        assert!(text.contains("edited after midnight"));
+    }
+
+    #[test]
+    fn the_evening_prompt_stays_due_until_four() {
+        let s = Schedule::new("20:00", 15, 3);
+        let t = Tracker::default();
+        assert!(t.due(&s, at(12, 0, 40), false), "not written: still due after midnight");
+        assert!(!t.due(&s, at(12, 0, 40), true));
+        assert_eq!(s.mode(at(12, 0, 40), false), Mode::Due);
+        assert_eq!(s.mode(at(12, 0, 40), true), Mode::Edit);
+        assert!(!t.due(&s, at(12, 4, 0), false), "from 04:00 it is the new day, due at 20:00");
+        assert_eq!(s.mode(at(12, 4, 0), false), Mode::Early);
+        assert_eq!(s.waiting_since(at(12, 2, 0), false), Some(NaiveTime::from_hms_opt(20, 0, 0).unwrap()));
+    }
+
     fn entry(note: &str) -> Entry {
         let habits = vec![(EXERCISE.into(), Some(true)), (DISTANCING.into(), Some(false))];
         Entry { day: Some(3), habits, legacy_exercise: String::new(), note: note.into() }
@@ -782,6 +948,138 @@ mod tests {
         assert!(t.due(&s, at(30, 20, 0), false));
     }
 
+    fn at_s(d: u32, h: u32, m: u32, sec: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 10, d).unwrap().and_hms_opt(h, m, sec).unwrap()
+    }
+
+    #[test]
+    fn a_snooze_counts_down_to_the_prompt_coming_back() {
+        let s = Schedule::new("20:00", 15, 3);
+        let mut t = Tracker::default();
+        // Nothing counts down before a snooze: not before the hour, not while the prompt is simply due.
+        assert_eq!(t.countdown(&s, at(31, 19, 0), false), None);
+        assert_eq!(t.countdown(&s, at(31, 20, 5), false), None);
+        assert!(!t.final_minute(&s, at(31, 20, 5), false));
+
+        t.snooze(&s, at_s(31, 20, 5, 8));
+        assert_eq!(t.countdown(&s, at_s(31, 20, 5, 8), false), Some(900));
+        assert_eq!(t.countdown(&s, at_s(31, 20, 5, 16), false), Some(892));
+        assert_eq!(minutes_seconds(892), "14:52");
+        assert!(!t.final_minute(&s, at_s(31, 20, 5, 16), false));
+        // Sixty seconds left is not yet the last minute; fifty-nine is.
+        assert_eq!(t.countdown(&s, at_s(31, 20, 19, 8), false), Some(60));
+        assert!(!t.final_minute(&s, at_s(31, 20, 19, 8), false));
+        assert_eq!(t.countdown(&s, at_s(31, 20, 19, 9), false), Some(59));
+        assert!(t.final_minute(&s, at_s(31, 20, 19, 9), false));
+        assert_eq!(t.countdown(&s, at_s(31, 20, 20, 7), false), Some(1));
+        // Time is up: no countdown, and the prompt is due again.
+        assert_eq!(t.countdown(&s, at_s(31, 20, 20, 8), false), None);
+        assert!(t.due(&s, at_s(31, 20, 20, 8), false));
+        // A part of a second left still shows as a whole one.
+        let nearly = at_s(31, 20, 20, 7) + TimeDelta::milliseconds(400);
+        assert_eq!(t.countdown(&s, nearly, false), Some(1));
+        assert_eq!((minutes_seconds(0), minutes_seconds(59), minutes_seconds(900), minutes_seconds(-5), minutes_seconds(6000)), ("00:00".into(), "00:59".into(), "15:00".into(), "00:00".into(), "100:00".into()));
+    }
+
+    #[test]
+    fn the_capsule_counts_a_test_down_and_opens_the_test_note_when_it_runs_out() {
+        // `--snooze-pill 5`: five seconds, the last minute from the start, a part of a second still a whole one.
+        assert_eq!(test_countdown(5000), Some((5, true)));
+        assert_eq!(test_countdown(4001), Some((5, true)));
+        assert_eq!(test_countdown(1), Some((1, true)));
+        assert_eq!((test_countdown(0), test_countdown(-250), test_countdown(-5000)), (None, None, None));
+        // The default quarter of an hour turns amber under a minute.
+        assert_eq!(test_countdown(900_000), Some((900, false)));
+        assert_eq!((test_countdown(60_000), test_countdown(59_999), test_countdown(59_000)), (Some((60, false)), Some((60, false)), Some((59, true))));
+
+        // Counting: shown, whether it was on screen or not.
+        let show = PillStep::Show { seconds: 5, last_minute: true };
+        assert_eq!((pill_step(Some((5, true)), true, false, false), pill_step(Some((5, true)), true, false, true)), (show, show));
+        // Run out to 0:00 on screen: a test's own countdown opens the test note, the journal's snooze asks the
+        // usual check (which a test's would fail outside the journal's hour).
+        assert_eq!(pill_step(test_countdown(0), true, false, true), PillStep::Ended(PillEnd::TestNote));
+        assert_eq!(pill_step(None, false, false, true), PillStep::Ended(PillEnd::Check));
+        // Something in the way: it hides and counts on; if it runs out while hidden, nothing opens over that.
+        assert_eq!(pill_step(Some((5, true)), true, true, true), PillStep::Hide);
+        assert_eq!(pill_step(Some((300, false)), false, true, true), PillStep::Hide);
+        assert_eq!(pill_step(Some((5, true)), true, true, false), PillStep::Rest);
+        assert_eq!((pill_step(None, true, true, false), pill_step(None, true, false, false), pill_step(None, false, false, false)), (PillStep::Rest, PillStep::Rest, PillStep::Rest));
+        // Run out while it showed counts even if quiet began in that same second.
+        assert_eq!(pill_step(None, true, true, true), PillStep::Ended(PillEnd::TestNote));
+
+        // A whole test, second by second: 3, 2, 1 on screen, then the test note, once.
+        let mut showing = false;
+        let mut seen = Vec::new();
+        for ms in [3000, 2000, 1000, 0, -1000] {
+            let step = pill_step(test_countdown(ms), true, false, showing);
+            showing = matches!(step, PillStep::Show { .. });
+            seen.push(step);
+        }
+        let shown = |seconds| PillStep::Show { seconds, last_minute: true };
+        assert_eq!(seen, [shown(3), shown(2), shown(1), PillStep::Ended(PillEnd::TestNote), PillStep::Rest]);
+    }
+
+    #[test]
+    fn snoozing_again_starts_the_countdown_again() {
+        let s = Schedule::new("20:00", 15, 3);
+        let mut t = Tracker::default();
+        t.snooze(&s, at(31, 20, 1));
+        assert_eq!(t.countdown(&s, at(31, 20, 11), false), Some(300));
+        // The prompt came back at 20:16 and is snoozed once more: a full quarter of an hour from then.
+        t.snooze(&s, at(31, 20, 17));
+        assert_eq!(t.countdown(&s, at(31, 20, 17), false), Some(900));
+        assert_eq!(t.countdown(&s, at(31, 20, 31), false), Some(60));
+        assert_eq!(t.snoozes(at(31, 20, 31)), 2);
+        // A snooze taken while one still runs (the note opened early from the capsule, then snoozed) also restarts it.
+        t.snooze(&s, at(31, 20, 20));
+        assert_eq!(t.countdown(&s, at(31, 20, 21), false), Some(840));
+        // After midnight it is still the same evening: the countdown goes on.
+        t.snooze(&s, at(31, 23, 55));
+        assert_eq!(t.countdown(&s, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(0, 5, 0).unwrap(), false), Some(300));
+    }
+
+    #[test]
+    fn opening_early_ends_the_countdown_and_keeps_the_snooze_count() {
+        let s = Schedule::new("20:00", 15, 3);
+        let mut t = Tracker::default();
+        t.snooze(&s, at(31, 20, 1));
+        assert!(t.countdown(&s, at(31, 20, 5), false).is_some());
+        // A click on the capsule opens the note before the snooze ends.
+        t.wake();
+        assert_eq!(t.countdown(&s, at(31, 20, 5), false), None);
+        assert!(!t.final_minute(&s, at(31, 20, 5), false));
+        assert!(t.due(&s, at(31, 20, 5), false), "with the note closed again without a snooze, it is simply due");
+        assert_eq!(t.snoozes(at(31, 20, 5)), 1, "the entry's header still says it was snoozed once");
+        // A prompt opened before the hour and closed waits for the hour: that is no snooze, so no capsule.
+        let mut early = Tracker::default();
+        early.close(&s, at(31, 18, 0));
+        assert_eq!(early.countdown(&s, at(31, 18, 30), false), None);
+        assert_eq!(early.countdown(&s, at(31, 19, 59), false), None);
+        assert!(!early.final_minute(&s, at(31, 19, 59), false));
+        assert_eq!(early.countdown(&s, at(31, 20, 0), false), None);
+    }
+
+    #[test]
+    fn writing_the_note_clears_the_countdown_for_the_day() {
+        let s = Schedule::new("20:00", 15, 3);
+        let mut t = Tracker::default();
+        t.snooze(&s, at(31, 20, 1));
+        // The note was written elsewhere (the file says done): nothing counts down, though the snooze is still set.
+        assert_eq!(t.countdown(&s, at(31, 20, 5), true), None);
+        assert!(!t.final_minute(&s, at(31, 20, 15), true));
+        assert_eq!(t.countdown(&s, at(31, 20, 5), false), Some(660));
+        // Saved here: the tracker starts over, and stays quiet for the rest of the day.
+        t.saved();
+        assert_eq!(t.countdown(&s, at(31, 20, 5), false), None);
+        assert_eq!(t.countdown(&s, at(31, 23, 0), true), None);
+        // A snooze left over from an evening never written does not count down the next day.
+        let mut missed = Tracker::default();
+        missed.snooze(&s, at(30, 23, 50));
+        assert_eq!(missed.countdown(&s, at(30, 23, 55), false), Some(600));
+        assert_eq!(missed.countdown(&s, at(31, 9, 0), false), None);
+        assert_eq!(missed.countdown(&s, at(31, 20, 30), false), None, "the next evening is due, not snoozed");
+    }
+
     #[test]
     fn mode_status_and_settings_fallbacks() {
         let s = Schedule::new("21:30", 0, 0);
@@ -790,6 +1088,9 @@ mod tests {
         assert_eq!(s.mode(at(31, 21, 29), false), Mode::Early);
         assert_eq!(s.mode(at(31, 21, 30), false), Mode::Due);
         assert_eq!(s.mode(at(31, 9, 0), true), Mode::Edit);
+        assert_eq!(s.waiting_since(at(31, 21, 29), false), None);
+        assert_eq!(s.waiting_since(at(31, 23, 0), false), Some(s.at));
+        assert_eq!(s.waiting_since(at(31, 23, 0), true), None);
         let t = Tracker::default();
         assert_eq!(t.status(&s, at(31, 9, 0), false), "Opens at 21:30");
         assert_eq!(t.status(&s, at(31, 22, 0), false), "Due now");

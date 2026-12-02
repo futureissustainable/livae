@@ -5,7 +5,8 @@
 //
 // `seconds` is the first wait of the day. `step` is what each pass adds to it
 // for the rest of the day — 0 means the wait never grows. Resets at local
-// midnight, and there is no ceiling where step > 0.
+// midnight, and there is no ceiling where step > 0. An optional `pass_minutes`
+// gives that site its own pass length instead of PASS_MINUTES.
 export const SITES = [
   { id: 'x', label: 'X', domains: ['twitter.com', 'x.com'], seconds: 20, step: 5 },
   { id: 'reddit', label: 'Reddit', domains: ['reddit.com'], seconds: 20, step: 5 },
@@ -15,6 +16,25 @@ export const SITES = [
 
 // Once through, how long the site stays open before the gate returns.
 export const PASS_MINUTES = 15
+
+// A domain as the browser's rules take it: lower case, without a scheme, path, port or spaces ("Reddit.com" and
+// " https://old.reddit.com/r/all " both work). Null when it is not a domain. One domain the browser refuses would
+// stop every rule from updating.
+export function canonicalDomain (text) {
+  if (typeof text !== 'string') return null
+  const typed = text.trim()
+  try {
+    // A rule on reddit.com also covers www.reddit.com, not the other way round: a leading www. is dropped (11.11.2026).
+    const host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(typed) ? typed : 'http://' + typed).hostname.replace(/^\.+|\.+$/g, '')
+      .replace(/^www\.(?=[^.]+\.)/, '')
+    return /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) ? host : null
+  } catch {
+    return null
+  }
+}
+
+// The domains of a site or a block in canonical form, without the unusable ones.
+export const canonicalDomains = domains => [...new Set(domains.map(canonicalDomain).filter(Boolean))]
 
 export function siteForUrl (url, sites = SITES) {
   let host
