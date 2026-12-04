@@ -1,420 +1,367 @@
-//! Digits: six numbers, one target, the four operations on whole numbers. A result takes the place of the second
-//! number and the first is used up; subtraction must stay above zero and division must come out exact. The target is
-//! made by working forward from the day's own numbers, so it can always be reached.
+//! Digits: the sums that come up on a live call. Somebody asks, half a minute runs, and you type what you would say
+//! out loud: within 2% counts. The figures are dealt anew each time, so there is nothing to learn by heart but the
+//! way there, which the reveal shows.
 
-use chrono::NaiveDate;
+use super::sharp::Answer;
+use super::{grouped, Rng};
 
-use super::Rng;
+/// How far off still counts.
+pub const TOLERANCE: f64 = 0.02;
+/// Points for an answer, plus one for each second left.
+const RIGHT: i32 = 30;
+/// Longest answer that can be typed.
+const ROOM: usize = 7;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Op {
-    Add,
-    Sub,
-    Mul,
-    Div,
+/// One question with its figures.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sum {
+    /// What the other side says.
+    pub say: &'static str,
+    pub facts: Vec<(&'static str, String)>,
+    pub answer: f64,
+    pub unit: &'static str,
+    /// The way there in your head, step by step.
+    pub steps: Vec<String>,
 }
 
-impl Op {
-    pub const ALL: [Op; 4] = [Op::Add, Op::Sub, Op::Mul, Op::Div];
-
-    pub fn symbol(self) -> &'static str {
-        match self {
-            Op::Add => "+",
-            Op::Sub => "\u{2212}",
-            Op::Mul => "\u{00D7}",
-            Op::Div => "\u{00F7}",
-        }
-    }
-
-    /// `a op b` when the result is a whole number above zero.
-    pub fn apply(self, a: u32, b: u32) -> Option<u32> {
-        match self {
-            Op::Add => a.checked_add(b),
-            Op::Sub => a.checked_sub(b),
-            Op::Mul => a.checked_mul(b),
-            Op::Div => (b != 0 && a.is_multiple_of(b)).then(|| a / b),
-        }
-        .filter(|r| *r > 0)
-    }
+fn eur(v: f64) -> String {
+    format!("{} EUR", grouped(v.round() as u64))
 }
 
-/// One line of the trail: "4 × 100 = 400".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Step {
-    pub a: u32,
-    pub op: Op,
-    pub b: u32,
-    pub result: u32,
+/// Without a useless ".0": 8, 28.4, 2.25.
+fn plain(v: f64) -> String {
+    let text = if v >= 1000.0 { return grouped(v.round() as u64) } else { format!("{:.*}", if v < 10.0 { 2 } else { 1 }, v) };
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
 }
 
-/// The day's numbers and target, with the way the target was built (one way to reach it).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Puzzle {
-    /// Smallest first.
-    pub numbers: [u32; 6],
-    pub target: u32,
-    pub solution: Vec<Step>,
+fn percent(v: f64) -> String {
+    format!("{}%", plain(v))
 }
 
-const LARGE: [u32; 4] = [25, 50, 75, 100];
-pub const TARGET_MIN: u32 = 101;
-pub const TARGET_MAX: u32 = 999;
-
-/// The puzzle of `date`.
-pub fn puzzle(date: NaiveDate) -> Puzzle {
-    let mut rng = Rng::for_day(date, "digits");
-    for _ in 0..500 {
-        if let Some(p) = attempt(&mut rng) {
-            return p;
-        }
-    }
-    // Never reached in practice (a test deals ten years of days); a sound puzzle all the same.
-    let step = |a, op: Op, b| Step { a, op, b, result: op.apply(a, b).unwrap_or(0) };
-    Puzzle { numbers: [4, 6, 9, 25, 75, 100], target: 431, solution: vec![step(4, Op::Mul, 100), step(400, Op::Add, 25), step(425, Op::Add, 6)] }
+/// `from` to `to` in steps of `step`.
+fn pick(d: &mut Rng, from: u32, to: u32, step: u32) -> f64 {
+    (from + step * d.below(((to - from) / step + 1) as usize) as u32) as f64
 }
 
-/// One try: one or two large numbers and small ones (each of 1 to 10 at most twice), then three or four operations
-/// that each use the result so far and one more number.
-fn attempt(rng: &mut Rng) -> Option<Puzzle> {
-    let mut large = LARGE;
-    rng.shuffle(&mut large);
-    let n_large = 1 + rng.below(2);
-    let mut small: Vec<u32> = (1..=10).chain(1..=10).collect();
-    rng.shuffle(&mut small);
-    let mut numbers = [0u32; 6];
-    for (i, slot) in numbers.iter_mut().enumerate() {
-        *slot = if i < n_large { large[i] } else { small[i - n_large] };
-    }
-    numbers.sort_unstable();
-
-    let mut pool = numbers.to_vec();
-    rng.shuffle(&mut pool);
-    let steps = 3 + rng.below(2);
-    let mut value = pool.pop()?;
-    let mut solution = Vec::with_capacity(steps);
-    for _ in 0..steps {
-        let other = pool.pop()?;
-        let mut ops = Op::ALL;
-        rng.shuffle(&mut ops);
-        // The result first or second, whichever the operation allows; dull steps (×1, ÷1, a result already on the
-        // table) are passed over.
-        let found = ops.iter().find_map(|&op| {
-            [(value, other), (other, value)].into_iter().find_map(|(a, b)| {
-                let r = op.apply(a, b)?;
-                let dull = matches!(op, Op::Mul | Op::Div) && (a == 1 || b == 1) || r == a || r == b || r > 9999;
-                (!dull).then_some(Step { a, op, b, result: r })
-            })
-        })?;
-        value = found.result;
-        solution.push(found);
-    }
-    // The target is new on the table only with the last step: no shorter way hides inside its own solution.
-    let early = solution[..solution.len() - 1].iter().any(|s| s.result == value);
-    let ok = (TARGET_MIN..=TARGET_MAX).contains(&value) && !numbers.contains(&value) && !early;
-    ok.then_some(Puzzle { numbers, target: value, solution })
+fn one(d: &mut Rng, of: &[f64]) -> f64 {
+    of[d.below(of.len())]
 }
 
-/// What a press on a number did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tap {
-    /// Nothing to do there (a used-up place, or the game is over).
-    Ignored,
-    /// The number is picked (as the first number, or instead of the one picked before).
-    Picked,
-    /// The pick was dropped.
-    Cleared,
-    /// The operation ran; its result stands where the second number stood.
-    Applied(u32),
-    /// The operation has no whole result above zero.
-    Invalid,
-}
+type Kind = (&'static str, fn(&mut Rng) -> Sum);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+const KINDS: &[Kind] = &[
+    ("vat-out", |d| {
+        let (price, vat) = (pick(d, 24, 180, 3) * 1000.0, one(d, &[19.0, 20.0, 21.0, 25.0]));
+        Sum { say: "\u{201C}And what is that without VAT?\u{201D}", facts: vec![("Price", eur(price)), ("VAT inside", percent(vat))], answer: price / (1.0 + vat / 100.0), unit: "EUR",
+            steps: vec![format!("Divide by {}, do not take {} off", 1.0 + vat / 100.0, percent(vat)), format!("{}k ÷ {} = {}k", plain(price / 1000.0), 1.0 + vat / 100.0, plain(price / 1000.0 / (1.0 + vat / 100.0)))] }
+    }),
+    ("vat-in", |d| {
+        let (price, vat) = (pick(d, 22, 160, 2) * 1000.0, one(d, &[19.0, 20.0, 21.0, 25.0]));
+        Sum { say: "\u{201C}What do I pay in the end, with VAT?\u{201D}", facts: vec![("Net price", eur(price)), ("VAT", percent(vat))], answer: price * (1.0 + vat / 100.0), unit: "EUR",
+            steps: vec![format!("10% is {}, so {} is {}", plain(price / 10.0), percent(vat), plain(price * vat / 100.0)), format!("Add it: {}", plain(price * (1.0 + vat / 100.0)))] }
+    }),
+    ("margin-after-discount", |d| {
+        let (price, margin, off) = (pick(d, 40, 160, 10) * 1000.0, pick(d, 24, 44, 2), one(d, &[4.0, 5.0, 8.0, 10.0]));
+        Sum { say: "\u{201C}Take a bit off and I sign today.\u{201D} What margin is left?", facts: vec![("Price", eur(price)), ("Margin now", percent(margin)), ("Discount", percent(off))], answer: (margin - off) / (100.0 - off) * 100.0, unit: "%",
+            steps: vec![format!("Of 100, {} profit is left", plain(margin - off)), format!("{} ÷ {} = {}", plain(margin - off), plain(100.0 - off), percent((margin - off) / (100.0 - off) * 100.0))] }
+    }),
+    ("per-m2", |d| {
+        let (area, rate) = (pick(d, 36, 140, 4), pick(d, 1200, 2400, 25));
+        Sum { say: "\u{201C}What does that make per square metre?\u{201D}", facts: vec![("Price", eur(area * rate)), ("Area", format!("{} m²", plain(area)))], answer: rate, unit: "EUR/m²",
+            steps: vec![format!("{} × 1,000 = {}", plain(area), plain(area * 1000.0)), format!("The rest, {}, is {} more per m²", plain(area * rate - area * 1000.0), plain(rate - 1000.0))] }
+    }),
+    ("payback", |d| {
+        let (years, saves) = (pick(d, 5, 14, 1), pick(d, 300, 1200, 50));
+        Sum { say: "\u{201C}When has the better insulation paid for itself?\u{201D}", facts: vec![("Extra cost", eur(years * saves)), ("Saves a year", eur(saves))], answer: years, unit: "years",
+            steps: vec!["Cost ÷ saving a year".into(), format!("{} ÷ {} = {}", plain(years * saves), plain(saves), plain(years))] }
+    }),
+    ("cost-per-customer", |d| {
+        let (leads, rate, each) = (pick(d, 40, 200, 20), one(d, &[5.0, 10.0, 15.0]), pick(d, 400, 2400, 100));
+        let buyers = leads * rate / 100.0;
+        Sum { say: "\u{201C}What did one customer cost us in ads?\u{201D}", facts: vec![("Ads", eur(buyers * each)), ("Leads", plain(leads)), ("Leads that buy", percent(rate))], answer: each, unit: "EUR",
+            steps: vec![format!("{} of {} = {} customers", percent(rate), plain(leads), plain(buyers)), format!("{} ÷ {} = {}", plain(buyers * each), plain(buyers), plain(each))] }
+    }),
+    ("roas", |d| {
+        let (spend, back) = (pick(d, 4, 30, 2) * 1000.0, pick(d, 22, 68, 2) / 10.0);
+        Sum { say: "\u{201C}What is the return on ad spend?\u{201D}", facts: vec![("Ads", eur(spend)), ("Sales from them", eur(spend * back))], answer: back, unit: "times",
+            steps: vec!["Sales ÷ ads".into(), format!("{} ÷ {} = {}", plain(spend * back / 1000.0), plain(spend / 1000.0), plain(back))] }
+    }),
+    ("break-even-roas", |d| {
+        let margin = one(d, &[16.0, 20.0, 25.0, 30.0, 32.0, 35.0, 40.0, 45.0, 60.0]);
+        let spend = pick(d, 5, 20, 1) * 1000.0;
+        Sum { say: "\u{201C}From what return do the ads stop losing money?\u{201D}", facts: vec![("Gross margin", percent(margin)), ("Ads", eur(spend))], answer: 100.0 / margin, unit: "times",
+            steps: vec!["1 ÷ margin, whatever you spend".into(), format!("100 ÷ {} = {}", plain(margin), plain(100.0 / margin))] }
+    }),
+    ("profit-after-ads", |d| {
+        let (spend, back, margin) = (pick(d, 2, 12, 1) * 1000.0, pick(d, 4, 8, 1), one(d, &[30.0, 40.0, 50.0]));
+        Sum { say: "\u{201C}Sales look great. What did we earn after the ads?\u{201D}", facts: vec![("Ads", eur(spend)), ("Return", format!("{} times", plain(back))), ("Gross margin", percent(margin))], answer: spend * back * margin / 100.0 - spend, unit: "EUR",
+            steps: vec![format!("Sales {}, of that {} = {}", plain(spend * back), percent(margin), plain(spend * back * margin / 100.0)), format!("Less {} = {}", plain(spend), plain(spend * back * margin / 100.0 - spend))] }
+    }),
+    ("markup-to-margin", |d| {
+        let (cost, up) = (pick(d, 20, 90, 5) * 100.0, one(d, &[20.0, 25.0, 30.0, 40.0, 50.0, 60.0, 80.0]));
+        Sum { say: "\u{201C}We put a markup on cost.\u{201D} What margin is that?", facts: vec![("Cost", eur(cost)), ("Markup", percent(up))], answer: up / (100.0 + up) * 100.0, unit: "%",
+            steps: vec![format!("Cost 100 sells for {}", plain(100.0 + up)), format!("{} ÷ {} = {}", plain(up), plain(100.0 + up), percent(up / (100.0 + up) * 100.0))] }
+    }),
+    ("price-for-margin", |d| {
+        let (cost, margin) = (pick(d, 12, 90, 3) * 1000.0, one(d, &[20.0, 25.0, 30.0, 35.0, 40.0]));
+        Sum { say: "\u{201C}What must it sell for to keep our margin?\u{201D}", facts: vec![("Cost", eur(cost)), ("Margin we want", percent(margin))], answer: cost / (1.0 - margin / 100.0), unit: "EUR",
+            steps: vec![format!("The cost is {} of the price", percent(100.0 - margin)), format!("{} ÷ {} = {}", plain(cost), (100.0 - margin) / 100.0, plain(cost / (1.0 - margin / 100.0)))] }
+    }),
+    ("before-discount", |d| {
+        let (full, off) = (pick(d, 12, 80, 4) * 100.0, one(d, &[10.0, 15.0, 20.0, 25.0, 30.0]));
+        Sum { say: "\u{201C}What did it cost before the sale?\u{201D}", facts: vec![("Sale price", eur(full * (1.0 - off / 100.0))), ("Discount", percent(off))], answer: full, unit: "EUR",
+            steps: vec![format!("You see {} of the old price", percent(100.0 - off)), format!("{} ÷ {} = {}", plain(full * (1.0 - off / 100.0)), (100.0 - off) / 100.0, plain(full))] }
+    }),
+    ("volume-for-discount", |d| {
+        let (margin, off) = (one(d, &[25.0, 30.0, 35.0, 40.0, 50.0]), one(d, &[5.0, 10.0, 15.0]));
+        Sum { say: "\u{201C}Cheaper, but we sell more.\u{201D} How much more for the same profit?", facts: vec![("Margin now", percent(margin)), ("Discount", percent(off))], answer: (margin / (margin - off) - 1.0) * 100.0, unit: "% more",
+            steps: vec![format!("Profit per sale: {} becomes {}", plain(margin), plain(margin - off)), format!("{} ÷ {} = {}", plain(off), plain(margin - off), percent(off / (margin - off) * 100.0))] }
+    }),
+    ("supplier-rise", |d| {
+        let (price, share, up) = (pick(d, 40, 120, 10) * 1000.0, one(d, &[30.0, 40.0, 50.0, 60.0]), one(d, &[10.0, 15.0, 20.0, 25.0]));
+        Sum { say: "\u{201C}Our timber gets more expensive.\u{201D} What does it cost us per home?", facts: vec![("Price of a home", eur(price)), ("Timber, share of it", percent(share)), ("Timber rises by", percent(up))], answer: price * share * up / 1e4, unit: "EUR",
+            steps: vec![format!("{} of {} = {} of the price", percent(up), percent(share), percent(share * up / 100.0)), format!("That is {}", plain(price * share * up / 1e4))] }
+    }),
+    ("compound", |d| {
+        let (start, rate, years) = (pick(d, 10, 50, 5) * 1000.0, one(d, &[4.0, 5.0, 6.0, 8.0, 10.0]), pick(d, 3, 5, 1));
+        Sum { say: "\u{201C}What is it worth if we leave it in?\u{201D}", facts: vec![("Today", eur(start)), ("Growth a year", percent(rate)), ("Years", plain(years))], answer: start * (1.0 + rate / 100.0).powf(years), unit: "EUR",
+            steps: vec![format!("{} × {} = {}, and a bit for growth on growth", plain(years), percent(rate), percent(years * rate)), format!("In all {}: {}", percent(((1.0 + rate / 100.0).powf(years) - 1.0) * 100.0), plain(start * (1.0 + rate / 100.0).powf(years)))] }
+    }),
+    ("doubling", |d| {
+        let rate = one(d, &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+        let now = pick(d, 200, 900, 50) * 1000.0;
+        Sum { say: "\u{201C}At this pace, when have we doubled?\u{201D}", facts: vec![("Sales now", eur(now)), ("Growth a year", percent(rate))], answer: 2f64.ln() / (1.0 + rate / 100.0).ln(), unit: "years",
+            steps: vec!["72 ÷ growth, whatever the size".into(), format!("72 ÷ {} = {}", plain(rate), plain(72.0 / rate))] }
+    }),
+    ("growth-a-year", |d| {
+        let (start, rate) = (pick(d, 2, 8, 1) * 100_000.0, one(d, &[10.0, 15.0, 20.0, 25.0, 30.0, 40.0]));
+        Sum { say: "\u{201C}How fast did you grow, per year?\u{201D}", facts: vec![("Two years ago", eur(start)), ("Now", eur(start * (1.0 + rate / 100.0).powi(2)))], answer: rate, unit: "% a year",
+            steps: vec![format!("Now ÷ then = {}", plain((1.0 + rate / 100.0).powi(2))), format!("What times itself is that? {}", 1.0 + rate / 100.0)] }
+    }),
+    ("yearly-churn", |d| {
+        let rate = one(d, &[2.0, 3.0, 4.0, 5.0]);
+        let now = pick(d, 200, 900, 100);
+        Sum { say: "\u{201C}A few leave each month.\u{201D} How many are still here in a year?", facts: vec![("Customers", plain(now)), ("Leave each month", percent(rate))], answer: (now * (1.0 - rate / 100.0).powi(12)).round(), unit: "customers",
+            steps: vec![format!("{} twelve times over: {} stay", percent(100.0 - rate), percent((1.0 - rate / 100.0).powi(12) * 100.0)), format!("Of {}: {}", plain(now), plain((now * (1.0 - rate / 100.0).powi(12)).round()))] }
+    }),
+    ("late-penalty", |d| {
+        let (price, rate, days) = (pick(d, 40, 160, 10) * 1000.0, one(d, &[0.1, 0.2, 0.3, 0.5]), pick(d, 10, 40, 5));
+        Sum { say: "\u{201C}You are late. What do you owe us?\u{201D}", facts: vec![("Contract price", eur(price)), ("Penalty a day", percent(rate)), ("Days late", plain(days))], answer: price * rate / 100.0 * days, unit: "EUR",
+            steps: vec![format!("{} × {} = {}", plain(days), percent(rate), percent(days * rate)), format!("Of {}: {}", plain(price), plain(price * rate / 100.0 * days))] }
+    }),
+    ("loan-month", |d| {
+        let (sum, rate) = (pick(d, 60, 300, 20) * 1000.0, one(d, &[3.0, 4.0, 6.0, 7.2, 9.0]));
+        Sum { say: "\u{201C}What is the interest in the first month?\u{201D}", facts: vec![("Loan", eur(sum)), ("Interest a year", percent(rate))], answer: sum * rate / 1200.0, unit: "EUR",
+            steps: vec![format!("{} ÷ 12 = {} a month", percent(rate), percent(rate / 12.0)), format!("Of {}: {}", plain(sum), plain(sum * rate / 1200.0))] }
+    }),
+    ("balance", |d| {
+        let (net, vat, paid) = (pick(d, 20, 90, 5) * 1000.0, one(d, &[19.0, 20.0, 21.0]), one(d, &[30.0, 40.0, 50.0]));
+        Sum { say: "\u{201C}So what is left to pay?\u{201D}", facts: vec![("Net price", eur(net)), ("VAT", percent(vat)), ("Paid, with VAT", percent(paid))], answer: net * (1.0 + vat / 100.0) * (1.0 - paid / 100.0), unit: "EUR",
+            steps: vec![format!("With VAT: {}", plain(net * (1.0 + vat / 100.0))), format!("{} of that: {}", percent(100.0 - paid), plain(net * (1.0 + vat / 100.0) * (1.0 - paid / 100.0)))] }
+    }),
+    ("runway", |d| {
+        let (months, gap, income) = (pick(d, 5, 18, 1), pick(d, 10, 40, 5) * 1000.0, pick(d, 20, 60, 10) * 1000.0);
+        Sum { say: "\u{201C}How many months does the cash last?\u{201D}", facts: vec![("Cash", eur(months * gap)), ("Income a month", eur(income)), ("Costs a month", eur(income + gap))], answer: months, unit: "months",
+            steps: vec![format!("Cash lost a month: {}", plain(gap)), format!("{} ÷ {} = {}", plain(months * gap), plain(gap), plain(months))] }
+    }),
+    ("break-even-units", |d| {
+        let (units, left, cost) = (pick(d, 20, 120, 5), pick(d, 40, 200, 20), pick(d, 60, 300, 20));
+        Sum { say: "\u{201C}How many must we sell to cover the fixed costs?\u{201D}", facts: vec![("Fixed costs", eur(units * left)), ("Price", eur(cost + left)), ("Cost of one", eur(cost))], answer: units, unit: "pieces",
+            steps: vec![format!("Each leaves {}", plain(left)), format!("{} ÷ {} = {}", plain(units * left), plain(left), plain(units))] }
+    }),
+    ("view-to-sale", |d| {
+        let (price, click, buy) = (one(d, &[4.0, 5.0, 8.0, 10.0]), one(d, &[1.0, 2.0]), one(d, &[2.0, 4.0, 5.0]));
+        // 1,000 views, of which these many buy.
+        let buyers = click * buy / 10.0;
+        Sum { say: "\u{201C}So what does one sale cost us?\u{201D}", facts: vec![("1,000 views cost", eur(price)), ("Views that click", percent(click)), ("Clicks that buy", percent(buy))], answer: price / buyers, unit: "EUR",
+            steps: vec![format!("1,000 views bring {} clicks, {} sales", plain(click * 10.0), plain(buyers)), format!("{} ÷ {} = {}", plain(price), plain(buyers), plain(price / buyers))] }
+    }),
+];
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Digits {
-    puzzle: Puzzle,
-    /// The six places; None once a number is used up.
-    tiles: [Option<u32>; 6],
-    steps: Vec<Step>,
-    /// The places before each step, for undo.
-    before: Vec<[Option<u32>; 6]>,
-    first: Option<usize>,
-    op: Option<Op>,
-    /// Where the newest result stands (drawn with a pop).
-    fresh: Option<usize>,
+    at: usize,
+    sum: Sum,
+    typed: String,
+    left: u32,
+    answer: Option<Answer>,
 }
 
 impl Digits {
-    pub fn new(date: NaiveDate) -> Self {
-        Self::with(puzzle(date))
+    pub fn count() -> usize {
+        KINDS.len()
     }
 
-    pub fn with(puzzle: Puzzle) -> Self {
-        let tiles = puzzle.numbers.map(Some);
-        Self { puzzle, tiles, steps: Vec::new(), before: Vec::new(), first: None, op: None, fresh: None }
+    pub fn new(at: usize, mut dice: Rng) -> Self {
+        Self { at, sum: KINDS[at].1(&mut dice), typed: String::new(), left: 30, answer: None }
     }
 
-    pub fn puzzle(&self) -> &Puzzle {
-        &self.puzzle
+    /// The kind of question, whatever its figures.
+    pub fn kind(&self) -> &'static str {
+        KINDS[self.at].0
     }
 
-    pub fn target(&self) -> u32 {
-        self.puzzle.target
+    pub fn sum(&self) -> &Sum {
+        &self.sum
     }
 
-    pub fn tiles(&self) -> &[Option<u32>; 6] {
-        &self.tiles
+    pub fn typed(&self) -> &str {
+        &self.typed
     }
 
-    pub fn steps(&self) -> &[Step] {
-        &self.steps
+    pub fn answer(&self) -> Option<Answer> {
+        self.answer
     }
 
-    pub fn first(&self) -> Option<usize> {
-        self.first
+    pub fn set_left(&mut self, seconds: u32) {
+        self.left = seconds;
     }
 
-    pub fn op(&self) -> Option<Op> {
-        self.op
-    }
-
-    pub fn fresh(&self) -> Option<usize> {
-        self.fresh
-    }
-
-    /// The target stands on the table.
-    pub fn solved(&self) -> bool {
-        self.tiles.contains(&Some(self.puzzle.target))
-    }
-
-    /// The number on the table nearest the target, and how far it is.
-    pub fn closest(&self) -> (u32, u32) {
-        let t = self.puzzle.target;
-        self.tiles.iter().flatten().map(|&v| (v, v.abs_diff(t))).min_by_key(|&(v, d)| (d, std::cmp::Reverse(v))).unwrap_or((0, t))
-    }
-
-    /// A press on place `i`: pick the first number, or run the chosen operation on it.
-    pub fn tap(&mut self, i: usize) -> Tap {
-        if self.solved() || i >= 6 || self.tiles[i].is_none() {
-            return Tap::Ignored;
+    /// The exact answer, as it reads.
+    pub fn exact(&self) -> String {
+        match self.sum.unit {
+            u if u.starts_with('%') => format!("{}{u}", plain(self.sum.answer)),
+            u => format!("{} {u}", plain(self.sum.answer)),
         }
-        let (Some(first), Some(op)) = (self.first, self.op) else {
-            let again = self.first == Some(i);
-            self.first = (!again).then_some(i);
-            self.op = None;
-            return if again { Tap::Cleared } else { Tap::Picked };
+    }
+
+    /// A figure, a point or a comma, or a "k" for thousands.
+    pub fn press(&mut self, c: char) -> bool {
+        let t = &self.typed;
+        let fits = match c.to_ascii_lowercase() {
+            '0'..='9' => true,
+            '.' | ',' => !t.is_empty() && !t.ends_with(['.', ',']),
+            'k' => t.ends_with(|c: char| c.is_ascii_digit()),
+            _ => false,
         };
-        if first == i {
-            self.first = None;
-            self.op = None;
-            return Tap::Cleared;
+        let ok = self.answer.is_none() && fits && t.len() < ROOM && !t.ends_with('k');
+        if ok {
+            self.typed.push(c.to_ascii_lowercase());
         }
-        let (Some(a), Some(b)) = (self.tiles[first], self.tiles[i]) else { return Tap::Ignored };
-        let Some(result) = op.apply(a, b) else { return Tap::Invalid };
-        self.before.push(self.tiles);
-        self.tiles[first] = None;
-        self.tiles[i] = Some(result);
-        self.steps.push(Step { a, op, b, result });
-        // The result stays picked, ready for the next operation.
-        self.first = Some(i);
-        self.op = None;
-        self.fresh = Some(i);
-        Tap::Applied(result)
+        ok
     }
 
-    /// Choose the operation (once a first number is picked); the same one again drops it.
-    pub fn choose(&mut self, op: Op) -> bool {
-        if self.solved() || self.first.is_none() {
-            return false;
+    pub fn erase(&mut self) -> bool {
+        self.answer.is_none() && self.typed.pop().is_some()
+    }
+
+    /// The typed number. A point or a comma parts thousands or decimals, as its writer means it ("65,546" and
+    /// "28,4"): where both can be meant, the reading nearer the answer is taken, since they lie a thousandfold apart.
+    fn value(&self) -> Option<f64> {
+        let (digits, times) = match self.typed.strip_suffix('k') {
+            Some(d) => (d, 1000.0),
+            None => (self.typed.as_str(), 1.0),
+        };
+        let whole: Option<f64> = {
+            let mut groups = digits.split(['.', ',']);
+            let first = groups.next().unwrap_or("");
+            let rest: Vec<&str> = groups.collect();
+            (!rest.is_empty() && !first.is_empty() && first.len() <= 3 && rest.iter().all(|g| g.len() == 3)).then(|| digits.replace(['.', ','], "").parse().ok()).flatten()
+        };
+        let decimal: Option<f64> = digits.replace(',', ".").parse().ok();
+        [decimal, whole].into_iter().flatten().map(|v| v * times).min_by(|a, b| self.off(*a).total_cmp(&self.off(*b)))
+    }
+
+    /// How far `v` is off, as a share of the answer.
+    fn off(&self, v: f64) -> f64 {
+        (v / self.sum.answer - 1.0).abs()
+    }
+
+    /// How far off the answer was, in percent; None with nothing typed.
+    pub fn missed_by(&self) -> Option<f64> {
+        self.value().map(|v| self.off(v) * 100.0)
+    }
+
+    /// Say it: the answer is locked.
+    pub fn submit(&mut self) -> bool {
+        let ready = self.answer.is_none() && self.value().is_some();
+        if ready {
+            self.time_up();
         }
-        self.op = (self.op != Some(op)).then_some(op);
-        true
+        ready
     }
 
-    /// Take the last step back.
-    pub fn undo(&mut self) -> bool {
-        let Some(tiles) = self.before.pop() else { return false };
-        self.tiles = tiles;
-        self.steps.pop();
-        self.first = None;
-        self.op = None;
-        self.fresh = None;
-        true
-    }
-
-    /// The table as dealt.
-    pub fn reset(&mut self) {
-        *self = Self::with(self.puzzle.clone());
-    }
-
-    /// "Exact · 4 steps", once solved.
-    pub fn result(&self) -> Option<String> {
-        let n = self.steps.len();
-        self.solved().then(|| format!("Exact \u{00B7} {n} step{}", if n == 1 { "" } else { "s" }))
+    /// What is typed when the clock runs out counts.
+    pub fn time_up(&mut self) {
+        if self.answer.is_none() {
+            let ok = self.value().is_some_and(|v| self.off(v) <= TOLERANCE + 1e-9);
+            self.answer = Some(Answer { ok, points: if ok { RIGHT + self.left as i32 } else { 0 }, sure: None });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
+    use std::collections::HashSet;
 
-    fn day(n: i64) -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap() + TimeDelta::days(n)
+    fn typed(g: &mut Digits, text: &str) {
+        while g.erase() {}
+        assert!(text.chars().all(|c| g.press(c)), "{text}");
     }
 
-    /// Play `steps` through the public presses, finding each number on the table.
-    fn play(game: &mut Digits, steps: &[Step]) {
-        for s in steps {
-            // The last result stays picked: drop the pick so each step starts clean.
-            if let Some(picked) = game.first() {
-                assert_eq!(game.tap(picked), Tap::Cleared);
+    #[test]
+    fn every_kind_deals_sums_a_head_can_do() {
+        assert_eq!(KINDS.iter().map(|k| k.0).collect::<HashSet<_>>().len(), KINDS.len());
+        for (at, (name, _)) in KINDS.iter().enumerate() {
+            let mut answers = HashSet::new();
+            for n in 0..300 {
+                let g = Digits::new(at, Rng::new(n));
+                let s = g.sum();
+                assert!(s.answer.is_finite() && s.answer >= 1.0 && s.answer < 1e6, "{name}: {}", s.answer);
+                assert!((2..=3).contains(&s.facts.len()) && s.steps.len() == 2, "{name}");
+                // The readout of the exact answer is itself a right answer, and so is the last step shown.
+                let mut own = g.clone();
+                typed(&mut own, plain(s.answer).as_str());
+                assert!(own.submit() && own.answer().unwrap().ok, "{name}: {} for {}", own.typed(), s.answer);
+                answers.insert(plain(s.answer));
             }
-            let a = game.tiles().iter().position(|t| *t == Some(s.a)).expect("first number on the table");
-            assert_eq!(game.tap(a), Tap::Picked);
-            assert!(game.choose(s.op));
-            let b = game.tiles().iter().enumerate().position(|(i, t)| i != a && *t == Some(s.b)).expect("second number on the table");
-            assert_eq!(game.tap(b), Tap::Applied(s.result));
+            assert!(answers.len() >= 4, "{name} always deals the same");
         }
     }
 
-    /// Every value that can be made from `tiles`, by trying every pair and operation.
-    fn reachable(tiles: &[u32], target: u32) -> bool {
-        if tiles.contains(&target) {
-            return true;
-        }
-        for i in 0..tiles.len() {
-            for j in 0..tiles.len() {
-                if i == j {
-                    continue;
-                }
-                for op in Op::ALL {
-                    // Addition and multiplication once per pair.
-                    if matches!(op, Op::Add | Op::Mul) && i > j {
-                        continue;
-                    }
-                    let Some(r) = op.apply(tiles[i], tiles[j]) else { continue };
-                    let mut next: Vec<u32> = tiles.iter().enumerate().filter(|(k, _)| *k != i && *k != j).map(|(_, v)| *v).collect();
-                    next.push(r);
-                    if reachable(&next, target) {
-                        return true;
-                    }
-                }
+    #[test]
+    fn the_last_step_ends_on_the_answer() {
+        for (at, kind) in KINDS.iter().enumerate() {
+            for n in 0..300 {
+                let g = Digits::new(at, Rng::new(n));
+                let last = g.sum().steps[1].replace([',', '%'], "").replace('k', "e3");
+                let near = last.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == 'e')).filter_map(|t| t.trim_matches('.').parse::<f64>().ok());
+                // Growth ends on the factor (1.2 for 20%), the others on the answer itself. The rule of 72 is a rule of thumb.
+                let a = g.sum().answer;
+                let ends = |v: f64| [a, 1.0 + a / 100.0].iter().any(|a| (v / a - 1.0).abs() < 0.032) || (kind.0 == "per-m2" && (v + 1000.0 - a).abs() < 1.0);
+                assert!(near.clone().any(ends), "{}: {:?} for {a}", kind.0, g.sum().steps);
             }
         }
-        false
+    }
+
+    fn vat() -> Digits {
+        let sum = Sum { say: "", facts: Vec::new(), answer: 78000.0 / 1.19, unit: "EUR", steps: Vec::new() };
+        Digits { at: 0, sum, typed: String::new(), left: 17, answer: None }
     }
 
     #[test]
-    fn operations_keep_whole_numbers_above_zero() {
-        assert_eq!(Op::Add.apply(4, 100), Some(104));
-        assert_eq!(Op::Sub.apply(100, 4), Some(96));
-        assert_eq!((Op::Sub.apply(4, 100), Op::Sub.apply(7, 7)), (None, None));
-        assert_eq!(Op::Mul.apply(4, 100), Some(400));
-        assert_eq!(Op::Mul.apply(u32::MAX, 2), None);
-        assert_eq!(Op::Div.apply(100, 4), Some(25));
-        assert_eq!((Op::Div.apply(100, 3), Op::Div.apply(4, 100), Op::Div.apply(4, 0)), (None, None, None));
-        assert_eq!(Op::ALL.map(Op::symbol), ["+", "−", "×", "÷"]);
-    }
-
-    #[test]
-    fn every_day_of_a_year_has_a_target_that_can_be_reached() {
-        let mut targets = std::collections::HashSet::new();
-        for n in 0..366 {
-            let p = puzzle(day(n));
-            assert_eq!(p, puzzle(day(n)), "the same day deals the same puzzle");
-            assert!((TARGET_MIN..=TARGET_MAX).contains(&p.target), "day {n}: target {}", p.target);
-            assert!(p.numbers.is_sorted() && p.numbers.iter().all(|v| (1..=10).contains(v) || LARGE.contains(v)), "day {n}: {:?}", p.numbers);
-            let large = p.numbers.iter().filter(|v| LARGE.contains(v)).count();
-            assert!((1..=2).contains(&large), "day {n}: {:?}", p.numbers);
-            assert!((1..=10).all(|v| p.numbers.iter().filter(|x| **x == v).count() <= 2));
-            assert!((3..=4).contains(&p.solution.len()));
-            assert!(!p.numbers.contains(&p.target));
-            // Its own way to the target, pressed out on the real table, ends exactly on it.
-            let mut g = Digits::with(p.clone());
-            assert!(!g.solved());
-            play(&mut g, &p.solution);
-            assert!(g.solved(), "day {n}: {p:?}");
-            assert_eq!(g.closest(), (p.target, 0));
-            assert_eq!(g.result(), Some(format!("Exact · {} steps", p.solution.len())));
-            targets.insert((p.numbers, p.target));
+    fn numbers_read_the_way_they_are_meant() {
+        for (text, ok) in [("65.5k", true), ("65,5k", true), ("65546", true), ("65,546", true), ("65.546", true), ("66k", true), ("67k", false), ("65.5", false), ("6.5546", false)] {
+            let mut g = vat();
+            typed(&mut g, text);
+            assert!(g.submit());
+            assert_eq!(g.answer().unwrap().ok, ok, "{text}");
         }
-        assert!(targets.len() > 360, "days should differ: {} distinct", targets.len());
-    }
-
-    #[test]
-    fn ten_years_of_days_never_need_the_spare_puzzle() {
-        for n in (0..3660).step_by(7) {
-            let mut rng = Rng::for_day(day(n), "digits");
-            assert!((0..500).any(|_| attempt(&mut rng).is_some()), "day {n}");
-        }
-    }
-
-    #[test]
-    fn a_search_over_every_move_agrees_the_targets_are_reachable() {
-        // Independent of how the puzzle was built: brute force over all pairs and operations.
-        for n in (0..366).step_by(13) {
-            let p = puzzle(day(n));
-            assert!(reachable(&p.numbers, p.target), "day {n}: {p:?}");
-        }
-        assert!(!reachable(&[1, 1, 2], 999));
-    }
-
-    fn sample() -> Digits {
-        Digits::with(Puzzle { numbers: [4, 6, 9, 25, 75, 100], target: 431, solution: Vec::new() })
-    }
-
-    #[test]
-    fn presses_pick_operate_and_chain_from_the_result() {
-        let mut g = sample();
-        assert_eq!(g.closest(), (100, 331));
-        assert!(!g.choose(Op::Mul), "an operation needs a first number");
-        assert_eq!(g.tap(0), Tap::Picked);
-        assert_eq!(g.tap(1), Tap::Picked, "without an operation a press moves the pick");
-        assert_eq!(g.tap(1), Tap::Cleared);
-        assert_eq!(g.tap(0), Tap::Picked);
-        assert!(g.choose(Op::Mul));
-        assert_eq!(g.tap(5), Tap::Applied(400));
-        assert_eq!(g.tiles(), &[None, Some(6), Some(9), Some(25), Some(75), Some(400)]);
-        assert_eq!((g.first(), g.op(), g.fresh()), (Some(5), None, Some(5)));
-        assert_eq!(g.closest(), (400, 31));
-        assert_eq!(g.tap(0), Tap::Ignored, "a used-up place");
-        // 400 + 25 = 425, + 6 = 431.
-        assert!(g.choose(Op::Add));
-        assert_eq!(g.tap(3), Tap::Applied(425));
-        assert!(g.choose(Op::Add));
-        assert_eq!(g.tap(1), Tap::Applied(431));
-        assert!(g.solved());
-        assert_eq!(g.result().as_deref(), Some("Exact · 3 steps"));
-        assert_eq!(g.steps().last(), Some(&Step { a: 425, op: Op::Add, b: 6, result: 431 }));
-        assert_eq!((g.tap(2), g.choose(Op::Add)), (Tap::Ignored, false), "solved: the table is closed");
-    }
-
-    #[test]
-    fn invalid_operations_change_nothing_and_undo_and_reset_walk_back() {
-        let mut g = sample();
-        g.tap(0);
-        g.choose(Op::Sub);
-        assert_eq!(g.tap(5), Tap::Invalid, "4 − 100");
-        assert_eq!((g.steps().len(), g.first(), g.op()), (0, Some(0), Some(Op::Sub)));
-        g.choose(Op::Div);
-        assert_eq!(g.tap(1), Tap::Invalid, "4 ÷ 6");
-        assert!(g.choose(Op::Div), "the same operation again drops it");
-        assert_eq!(g.op(), None);
-        g.choose(Op::Add);
-        assert_eq!(g.tap(0), Tap::Cleared, "the first number again drops the pick");
-        assert!(!g.undo(), "nothing to take back yet");
-
-        g.tap(5);
-        g.choose(Op::Div);
-        assert_eq!(g.tap(0), Tap::Applied(25));
-        g.choose(Op::Mul);
-        assert_eq!(g.tap(2), Tap::Applied(225));
-        assert_eq!(g.steps().len(), 2);
-        assert!(g.undo());
-        assert_eq!(g.tiles(), &[Some(25), Some(6), Some(9), Some(25), Some(75), None]);
-        assert_eq!((g.steps().len(), g.first(), g.fresh()), (1, None, None));
-        g.reset();
-        assert_eq!(g, sample());
-        assert_eq!(g.result(), None);
+        let mut g = vat();
+        assert!(!g.submit() && !g.press('k') && !g.press('.') && !g.press('x') && !g.erase());
+        typed(&mut g, "65.5K");
+        assert!(!g.press('1') && !g.press('k'), "nothing follows the k");
+        assert!(g.submit() && !g.submit() && !g.press('1') && !g.erase());
+        assert_eq!(g.answer(), Some(Answer { ok: true, points: 47, sure: None }));
+        assert!((g.missed_by().unwrap() - 0.07).abs() < 0.01);
+        assert_eq!(g.exact(), "65,546 EUR");
+        // Out of time: what stands there counts, nothing does not.
+        let (mut half, mut none) = (vat(), vat());
+        typed(&mut half, "65k");
+        half.set_left(0);
+        half.time_up();
+        none.time_up();
+        assert_eq!((half.answer().map(|a| a.points), none.answer().map(|a| (a.ok, a.points)), none.missed_by()), (Some(30), Some((false, 0)), None));
     }
 }

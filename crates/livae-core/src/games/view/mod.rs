@@ -4,17 +4,21 @@
 //! the clock go back into the `Session`, which owns the game being played. The clock comes ten times a second, and
 //! every frame while something glides (`Session::animating`).
 //!
-//! Sizes and colours follow the approved designs (Opus 5.5, 01.12.2026) and DESIGN.md: a 560 pt panel with 28 pt
-//! sides, the title style for a game's name, 44 pt rows, fills instead of glass on glass, the lit lane for a chosen
-//! row, hairlines that fade from the edge.
+//! Sizes and colours follow the approved designs (Opus 5.5, 01.12.2026; Daily Sharp, 04.12.2026) and DESIGN.md: a 560
+//! pt panel with 28 pt sides, the title style for a game's name, 44 pt rows, fills instead of glass on glass, the lit
+//! lane for a chosen row, hairlines that fade from the edge.
 
 mod dial;
 mod digits;
+mod drills;
+mod flaw;
 mod groups;
 mod lexis;
 pub mod metrics;
 mod picker;
 mod pulse;
+mod run;
+mod score;
 mod timeline;
 mod trivia;
 mod verdict;
@@ -23,12 +27,14 @@ use std::path::PathBuf;
 
 use chrono::NaiveDate;
 
-use super::{state, GameId};
+use super::sharp::{Run, WEEKS};
+use super::state::{self, GamesState};
+use super::GameId;
 use crate::icons::Icon;
 use crate::journal::DAY_COLORS;
 use crate::tokens::{self, color::dark};
 
-pub use picker::{picker, picker_step, PICKER_COLUMNS, PICKER_HEIGHT, PICKER_ROWS};
+pub use picker::{picker, picker_step, PICKER_HEIGHT};
 
 /// A game panel's width; its height is the scene's.
 pub const W: f32 = 560.0;
@@ -39,7 +45,7 @@ pub const INNER: f32 = W - 2.0 * PAD;
 pub const LARGEST: (f32, f32) = (W, tallest());
 
 const fn tallest() -> f32 {
-    let all = [digits::H, groups::H, lexis::H, pulse::H, timeline::H, dial::H, verdict::H, trivia::H];
+    let all = [run::H, score::H, drills::H, groups::H, lexis::H, pulse::H, timeline::H, trivia::H];
     let (mut i, mut max) = (0, 0.0);
     while i < all.len() {
         if all[i] > max {
@@ -57,6 +63,36 @@ const BUTTON_H: f32 = 40.0;
 const BOTTOM: f32 = 24.0;
 /// The block under the fading hairline that says why an answer matters.
 const WHY_H: f32 = 104.0;
+
+/// What the panel can show in place of the note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The day's three rounds, or their summary once they are played.
+    Sharp,
+    /// Every drill with how it is going, and the archive.
+    Drills,
+    /// Practice of one drill, or a game of the archive.
+    Game(GameId),
+}
+
+impl Place {
+    /// After `--game`: "sharp", "drills" or a game's id.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "sharp" => Some(Place::Sharp),
+            "drills" => Some(Place::Drills),
+            id => GameId::from_id(id).map(Place::Game),
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Place::Sharp => "sharp",
+            Place::Drills => "drills",
+            Place::Game(g) => g.id(),
+        }
+    }
+}
 
 /// A colour and how much of it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,12 +200,19 @@ pub enum Action {
     Dismiss,
     /// The footer's right button: skip to the note, the next question, or continue once finished.
     Proceed,
-    /// A tile of the picker.
-    Open(GameId),
-    Tile(usize),
-    Op(super::digits::Op),
-    Undo,
-    Reset,
+    /// The note's card, its "All drills", or a tile of that page.
+    Open(Place),
+    /// Flaw: a part of the sheet.
+    Part(usize),
+    /// Flaw and Dial: a confidence; it locks the answer.
+    Sure(usize),
+    /// Dial: the ruler. A press or a drag moves the nearer handle.
+    Ruler,
+    /// Verdict: a side, then the reason.
+    Side(usize),
+    Reason(super::verdict::Reason),
+    /// Digits: a key of its pad.
+    Pad(char),
     Word(usize),
     Shuffle,
     Deselect,
@@ -185,10 +228,6 @@ pub enum Action {
     Shift(isize),
     Lock,
     Truth,
-    /// The ruler: a press or a drag sets the needle.
-    Ruler,
-    Nudge(i32),
-    Side(usize),
     Answer(usize),
 }
 
@@ -210,8 +249,22 @@ pub struct Scene {
     pub hits: Vec<Hit>,
 }
 
+impl Item {
+    /// The same thing, moved.
+    fn moved(mut self, dx: f32, dy: f32) -> Self {
+        let shift = |p: &mut (f32, f32)| *p = (p.0 + dx, p.1 + dy);
+        match &mut self {
+            Item::Fill { x, y, .. } | Item::Stroke { x, y, .. } | Item::Text { x, y, .. } | Item::Icon { x, y, .. } | Item::Lane { x, y, .. } | Item::Hairline { x, y, .. } => (*x, *y) = (*x + dx, *y + dy),
+            Item::Line { x1, y1, x2, y2, .. } => (*x1, *y1, *x2, *y2) = (*x1 + dx, *y1 + dy, *x2 + dx, *y2 + dy),
+            Item::Curve { from, c1, c2, to, .. } => [from, c1, c2, to].into_iter().for_each(shift),
+            Item::Triangle { a, b, c, .. } => [a, b, c].into_iter().for_each(shift),
+        }
+        self
+    }
+}
+
 impl Scene {
-    fn new(w: f32, h: f32) -> Self {
+    pub(in crate::games) fn new(w: f32, h: f32) -> Self {
         Self { w, h, items: Vec::new(), hits: Vec::new() }
     }
 
@@ -230,16 +283,16 @@ impl Scene {
         self.items.iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text.as_str()) } else { None }).collect()
     }
 
-    fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+    pub(in crate::games) fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
         self.items.push(Item::Fill { x, y, w, h, radius, color });
     }
 
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    fn stroke(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: Color) {
+    pub(in crate::games) fn stroke(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: Color) {
         self.items.push(Item::Stroke { x, y, w, h, radius, width, color });
     }
 
-    fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
+    pub(in crate::games) fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
         self.items.push(Item::Line { x1, y1, x2, y2, width, color });
     }
 
@@ -253,16 +306,31 @@ impl Scene {
 
     /// One line of text in a box.
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    fn text(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
+    pub(in crate::games) fn text(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
         let Style { size, weight, tabular, caps, .. } = style;
         self.items.push(Item::Text { x, y, w, h, text: text.into(), size, weight, color, align, wrap: false, line: 0.0, tabular, caps });
     }
 
     /// Wrapped text from the box's top.
     #[allow(clippy::too_many_arguments)] // a box, a radius, a colour
-    fn paragraph(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
+    pub(in crate::games) fn paragraph(&mut self, text: impl Into<String>, x: f32, y: f32, w: f32, h: f32, style: Style, color: Color, align: Align) {
         let Style { size, weight, line, .. } = style;
         self.items.push(Item::Text { x, y, w, h, text: text.into(), size, weight, color, align, wrap: true, line, tabular: false, caps: false });
+    }
+
+    /// A trend in a box: a line through the weeks that have a value (`lo` at the bottom, `hi` at the top), the last one
+    /// marked in `color`.
+    #[allow(clippy::too_many_arguments)] // a box, a range, a colour
+    fn trend(&mut self, x: f32, y: f32, w: f32, h: f32, weeks: &[Option<f32>; WEEKS], (lo, hi): (f32, f32), color: Color) {
+        let at = |i: usize, v: f32| (x + w * i as f32 / (WEEKS - 1) as f32, y + h * (1.0 - ((v - lo) / (hi - lo)).clamp(0.0, 1.0)));
+        let points: Vec<(f32, f32)> = weeks.iter().enumerate().filter_map(|(i, v)| v.map(|v| at(i, v))).collect();
+        for p in points.windows(2) {
+            let (from, to, mid) = (p[0], p[1], (p[0].0 + p[1].0) / 2.0);
+            self.items.push(Item::Curve { from, c1: (mid, from.1), c2: (mid, to.1), to, width: 1.5, color: Color::white(0.55) });
+        }
+        if let Some((px, py)) = points.last() {
+            self.fill(px - 3.0, py - 3.0, 6.0, 6.0, 3.0, color);
+        }
     }
 
     /// The outline a control gets while the keyboard is on it: 1 pt of the focus grey, 3 pt outside.
@@ -292,15 +360,15 @@ pub struct Style {
 }
 
 impl Style {
-    const fn new(size: f32, weight: Weight, line: f32) -> Self {
+    pub(in crate::games) const fn new(size: f32, weight: Weight, line: f32) -> Self {
         Self { size, weight, line, tabular: false, caps: false }
     }
 
-    const fn figures(self) -> Self {
+    pub(in crate::games) const fn figures(self) -> Self {
         Self { tabular: true, ..self }
     }
 
-    fn width(self, text: &str) -> f32 {
+    pub(in crate::games) fn width(self, text: &str) -> f32 {
         metrics::width(text, self.size, self.weight, self.tabular, self.caps)
     }
 }
@@ -340,6 +408,8 @@ pub enum Outcome {
     None,
     /// Draw again.
     Redraw,
+    /// Another page shows, and its panel may have another size: place it again, then draw.
+    Resize,
     /// Leave the game: show the evening note.
     Back,
     /// Do what the note's own dismiss button does (snooze, close until the hour, cancel).
@@ -360,22 +430,32 @@ const SHAKE_MS: u32 = 240;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Game {
-    Digits(super::digits::Digits),
+    /// Three rounds of drills: the day's, or practice.
+    Run(Box<Run>),
+    /// How today went, and how it is going.
+    Score,
+    Drills,
     Groups(super::groups::Groups),
     Lexis(super::lexis::Lexis),
     Pulse(super::pulse::Pulse),
     Chrono(super::timeline::Chrono),
-    Dial(super::dial::Dial),
-    Verdict(super::verdict::Verdict),
     Trivia(super::trivia::Trivia),
 }
 
-/// One game being played: the engine, the clock in its header, and where the pointer and the keyboard are.
+/// What shows in place of the note: a page, its clock, and where the pointer and the keyboard are. One session lasts
+/// for a day; `open` goes from page to page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
-    id: GameId,
+    place: Place,
     date: NaiveDate,
     game: Game,
+    /// The game was picked on the page with all drills: "<" goes back there, not to the note.
+    from_drills: bool,
+    /// The last game left half played, with its time: opened again, it goes on.
+    parked: Option<(Place, Game, u64)>,
+    /// What was played so far; `store` is where it is kept (`games-state.json`; None keeps nothing).
+    log: GamesState,
+    store: Option<PathBuf>,
     /// Time played, stopped once the game is finished.
     elapsed_ms: u64,
     /// The footer's left button ("Snooze 15m", "Close").
@@ -391,30 +471,23 @@ pub struct Session {
     keys: bool,
     /// The keyboard's place in the game (a word, a card, an answer); each game reads it its own way.
     cursor: usize,
+    /// The keyboard's place on the three confidences.
+    sure: usize,
     notice: Option<Notice>,
     shake_ms: u32,
-    /// Where finished games are recorded (`games-state.json`); None records nothing.
-    store: Option<PathBuf>,
-    recorded: bool,
 }
 
 impl Session {
-    /// The game of `date`, at its start.
-    pub fn new(id: GameId, date: NaiveDate) -> Self {
-        let game = match id {
-            GameId::Digits => Game::Digits(super::digits::Digits::new(date)),
-            GameId::Groups => Game::Groups(super::groups::Groups::new(date)),
-            GameId::Lexis => Game::Lexis(super::lexis::Lexis::new(date)),
-            GameId::Pulse => Game::Pulse(super::pulse::Pulse::new(date)),
-            GameId::Chrono => Game::Chrono(super::timeline::Chrono::new(date)),
-            GameId::Dial => Game::Dial(super::dial::Dial::new(date)),
-            GameId::Verdict => Game::Verdict(super::verdict::Verdict::new(date)),
-            GameId::Trivia => Game::Trivia(super::trivia::Trivia::new(date)),
-        };
-        Self {
-            id,
+    /// `place` on `date`, with what was played so far read from `store` and written back there.
+    pub fn new(place: Place, date: NaiveDate, store: Option<PathBuf>) -> Self {
+        let mut s = Self {
+            place: Place::Drills,
             date,
-            game,
+            game: Game::Drills,
+            from_drills: false,
+            parked: None,
+            log: store.as_deref().map(GamesState::load).unwrap_or_default(),
+            store,
             elapsed_ms: 0,
             dismiss: "Snooze 15m".to_string(),
             hover: None,
@@ -424,17 +497,46 @@ impl Session {
             glide: [0.0; super::timeline::CARDS],
             keys: false,
             cursor: 0,
+            sure: 1,
             notice: None,
             shake_ms: 0,
-            store: None,
-            recorded: false,
-        }
+        };
+        s.open(place);
+        s
     }
 
-    /// Record the result in this file when the game is finished.
-    pub fn with_store(mut self, path: PathBuf) -> Self {
-        self.store = Some(path);
-        self
+    /// Show `place`. A game of today that was left half played goes on where it stopped.
+    pub fn open(&mut self, place: Place) {
+        self.from_drills = false;
+        if place == self.place && self.half_played() {
+            return;
+        }
+        self.pause();
+        if self.half_played() {
+            self.parked = Some((self.place, self.game.clone(), self.elapsed_ms));
+        }
+        (self.place, self.elapsed_ms, self.keys, self.notice, self.shake_ms) = (place, 0, false, None, 0);
+        (self.cursor, self.sure) = (0, 1);
+        if let Some((_, game, elapsed)) = self.parked.take_if(|(parked, ..)| *parked == place) {
+            (self.game, self.elapsed_ms) = (game, elapsed);
+            return;
+        }
+        let date = self.date;
+        self.game = match place {
+            Place::Sharp => Run::daily(date, &self.log).map_or(Game::Score, |run| Game::Run(Box::new(run))),
+            Place::Drills => Game::Drills,
+            Place::Game(GameId::Groups) => Game::Groups(super::groups::Groups::new(date)),
+            Place::Game(GameId::Lexis) => Game::Lexis(super::lexis::Lexis::new(date)),
+            Place::Game(GameId::Pulse) => Game::Pulse(super::pulse::Pulse::new(date)),
+            Place::Game(GameId::Chrono) => Game::Chrono(super::timeline::Chrono::new(date)),
+            Place::Game(GameId::Trivia) => Game::Trivia(super::trivia::Trivia::new(date)),
+            Place::Game(id) => Game::Run(Box::new(Run::practice(id, date, &self.log))),
+        };
+    }
+
+    /// A game is open and not at its end.
+    fn half_played(&self) -> bool {
+        !matches!(self.game, Game::Score | Game::Drills) && !self.finished()
     }
 
     /// The footer's left button, as the note's own dismiss button reads now.
@@ -442,35 +544,39 @@ impl Session {
         self.dismiss = label.to_string();
     }
 
-    pub fn id(&self) -> GameId {
-        self.id
+    pub fn place(&self) -> Place {
+        self.place
     }
 
     pub fn date(&self) -> NaiveDate {
         self.date
     }
 
-    /// The short result ("3/6", "Exact · 4 steps") once the game is finished.
-    pub fn result(&self) -> Option<String> {
+    /// A game of the archive, once it is finished: its short result ("3/6").
+    fn result(&self) -> Option<String> {
         match &self.game {
-            Game::Digits(g) => g.result(),
+            Game::Run(_) | Game::Score | Game::Drills => None,
             Game::Groups(g) => g.result(),
             Game::Lexis(g) => g.result(),
             Game::Pulse(g) => g.result(),
             Game::Chrono(g) => g.result(),
-            Game::Dial(g) => g.result(),
-            Game::Verdict(g) => g.result(),
             Game::Trivia(g) => g.result(),
         }
     }
 
     pub fn finished(&self) -> bool {
-        self.result().is_some()
+        match &self.game {
+            Game::Run(run) => run.finished(),
+            _ => self.result().is_some(),
+        }
     }
 
-    /// The header's clock: "0:07", "12:40".
-    pub fn clock(&self) -> String {
-        let s = self.elapsed_ms / 1000;
+    /// The header's clock: what is left of a drill's round, or the time a game took so far ("0:07", "12:40").
+    fn clock(&self) -> String {
+        let s = match &self.game {
+            Game::Run(run) => run.left().0 as u64,
+            _ => self.elapsed_ms / 1000,
+        };
         format!("{}:{:02}", s / 60, s % 60)
     }
 
@@ -481,13 +587,13 @@ impl Session {
 
     fn height(&self) -> f32 {
         match &self.game {
-            Game::Digits(_) => digits::H,
+            Game::Run(_) => run::H,
+            Game::Score => score::H,
+            Game::Drills => drills::H,
             Game::Groups(_) => groups::H,
             Game::Lexis(_) => lexis::H,
             Game::Pulse(_) => pulse::H,
             Game::Chrono(_) => timeline::H,
-            Game::Dial(_) => dial::H,
-            Game::Verdict(_) => verdict::H,
             Game::Trivia(_) => trivia::H,
         }
     }
@@ -497,20 +603,20 @@ impl Session {
         let mut s = Scene::new(W, self.height());
         self.header(&mut s);
         match &self.game {
-            Game::Digits(g) => self.digits(&mut s, g),
+            Game::Run(run) => self.run(&mut s, run),
+            Game::Score => self.score(&mut s),
+            Game::Drills => self.drills(&mut s),
             Game::Groups(g) => self.groups(&mut s, g),
             Game::Lexis(g) => self.lexis(&mut s, g),
             Game::Pulse(g) => self.pulse(&mut s, g),
             Game::Chrono(g) => self.chrono(&mut s, g),
-            Game::Dial(g) => self.dial(&mut s, g),
-            Game::Verdict(g) => self.verdict(&mut s, g),
             Game::Trivia(g) => self.trivia(&mut s, g),
         }
         self.footer(&mut s);
         s
     }
 
-    /// "< Digits" on the left, the clock on the right.
+    /// "< Lexis" on the left, the clock on the right.
     fn header(&self, s: &mut Scene) {
         let (x, y) = (PAD - 6.0, PAD);
         if self.hot(Action::Back) {
@@ -518,19 +624,35 @@ impl Session {
         }
         s.icon(Icon::ChevronLeft, x + 5.0, y + 5.0, 18.0, if self.hot(Action::Back) { TEXT } else { TERTIARY });
         // The whole "< Name" goes back, as a title bar's back button does.
-        let title = self.id.title();
+        let title = match &self.game {
+            Game::Run(run) => run.drill.id().title(),
+            Game::Score => "Daily Sharp",
+            Game::Drills => "All drills",
+            _ => match self.place {
+                Place::Game(id) => id.title(),
+                _ => "",
+            },
+        };
         s.text(title, PAD + 28.0, y, 300.0, HEADER_H, TITLE, TEXT, Align::Left);
         s.hit(x, y, 34.0 + TITLE.width(title), HEADER_H, Action::Back);
-        s.text(self.clock(), W - PAD - 80.0, y, 80.0, HEADER_H, LABEL.figures(), TERTIARY, Align::Right);
+        let (right, color) = match &self.game {
+            Game::Drills => return,
+            Game::Score => (self.date.format("%d.%m.%Y").to_string(), TERTIARY),
+            // The last ten seconds.
+            Game::Run(run) if !run.answered() && run.left().0 <= 10 => (self.clock(), AMBER),
+            _ => (self.clock(), TERTIARY),
+        };
+        s.text(right, W - PAD - 100.0, y, 100.0, HEADER_H, LABEL.figures(), color, Align::Right);
     }
 
-    /// The footer's right button: skip while playing, the next step of a round game, Continue once finished.
+    /// The footer's right button: skip while playing, the next step of a round game, the way on once finished.
     fn proceed(&self) -> (&'static str, bool) {
-        if self.finished() {
-            return ("Continue", true);
-        }
         match &self.game {
-            Game::Verdict(g) if g.picked().is_some() => ("Next duel", true),
+            Game::Score => ("Back to note", true),
+            Game::Drills => ("Back to note", false),
+            Game::Run(run) if run.finished() => (if run.is_daily() { "See today" } else { "Finish" }, true),
+            Game::Run(run) if run.answered() => ("Next", true),
+            _ if self.finished() => ("Continue", true),
             Game::Trivia(g) if g.picked().is_some() => ("Next question", true),
             _ => ("Skip to note", false),
         }
@@ -538,8 +660,12 @@ impl Session {
 
     fn footer(&self, s: &mut Scene) {
         let y = self.height() - BOTTOM - BUTTON_H;
-        let w = self.button_width(&self.dismiss);
-        self.quiet_button(s, PAD, y, w, BUTTON_H, &self.dismiss, Action::Dismiss, true);
+        let (left, action) = match self.game {
+            Game::Score => ("All drills", Action::Open(Place::Drills)),
+            _ => (self.dismiss.as_str(), Action::Dismiss),
+        };
+        let w = self.button_width(left);
+        self.quiet_button(s, PAD, y, w, BUTTON_H, left, action, true);
         let (title, primary) = self.proceed();
         let w = self.button_width(title);
         if primary {
@@ -577,7 +703,7 @@ impl Session {
         }
     }
 
-    /// A round icon button (undo, shuffle, play).
+    /// A round icon button (erase, shuffle, play).
     #[allow(clippy::too_many_arguments)]
     fn icon_button(&self, s: &mut Scene, x: f32, y: f32, size: f32, icon: Icon, action: Action, enabled: bool, outlined: bool) {
         let hot = enabled && self.hot(action);
@@ -668,7 +794,7 @@ impl Session {
         match self.pressed {
             Some(Action::Ruler) => {
                 self.dragging = true;
-                self.drag_ruler(x);
+                self.grab_ruler(x);
             }
             Some(Action::Card(row)) => self.take_card(row, y),
             _ => {}
@@ -717,31 +843,47 @@ impl Session {
     /// Do `action` (a press, or a key that stands for one).
     pub fn act(&mut self, action: Action) -> Outcome {
         let out = match action {
-            Action::Back => Outcome::Back,
+            Action::Back => self.leave(),
             Action::Dismiss => {
                 self.pause();
                 Outcome::Dismiss
             }
             Action::Proceed => self.go_on(),
-            Action::Open(_) => Outcome::None,
+            Action::Open(place) => self.turn_to(place),
             _ => self.play(action),
         };
         self.record();
         out
     }
 
+    /// Go to another page from inside the panel.
+    fn turn_to(&mut self, place: Place) -> Outcome {
+        self.open(place);
+        self.from_drills = matches!(place, Place::Game(_));
+        Outcome::Resize
+    }
+
+    /// The header's "<" and Esc: to the page the game was picked on, else to the note.
+    fn leave(&mut self) -> Outcome {
+        if self.from_drills { self.turn_to(Place::Drills) } else { Outcome::Back }
+    }
+
     /// The footer's right button.
     fn go_on(&mut self) -> Outcome {
         if self.finished() {
-            return Outcome::Back;
+            return match &self.game {
+                Game::Run(run) if run.is_daily() => self.turn_to(Place::Sharp),
+                Game::Run(_) => self.turn_to(Place::Drills),
+                _ => self.leave(),
+            };
         }
         let moved = match &mut self.game {
-            Game::Verdict(g) => g.next_round(),
+            Game::Run(run) => run.next_round(self.date, &self.log),
             Game::Trivia(g) => g.next_round(),
             _ => false,
         };
         if moved {
-            self.cursor = 0;
+            (self.cursor, self.sure) = (0, 1);
             Outcome::Redraw
         } else {
             Outcome::Back
@@ -750,15 +892,14 @@ impl Session {
 
     /// A press inside the game.
     fn play(&mut self, action: Action) -> Outcome {
-        let changed = match self.id {
-            GameId::Digits => self.digits_act(action),
-            GameId::Groups => self.groups_act(action),
-            GameId::Lexis => self.lexis_act(action),
-            GameId::Pulse => self.pulse_act(action),
-            GameId::Chrono => self.chrono_act(action),
-            GameId::Dial => self.dial_act(action),
-            GameId::Verdict => self.verdict_act(action),
-            GameId::Trivia => self.trivia_act(action),
+        let changed = match &self.game {
+            Game::Run(_) => self.run_act(action),
+            Game::Score | Game::Drills => false,
+            Game::Groups(_) => self.groups_act(action),
+            Game::Lexis(_) => self.lexis_act(action),
+            Game::Pulse(_) => self.pulse_act(action),
+            Game::Chrono(_) => self.chrono_act(action),
+            Game::Trivia(_) => self.trivia_act(action),
         };
         if changed { Outcome::Redraw } else { Outcome::None }
     }
@@ -766,18 +907,18 @@ impl Session {
     /// A key. Esc goes back to the note; Enter does the view's main action; the rest is each game's own.
     pub fn key(&mut self, key: Key, shift: bool) -> Outcome {
         if key == Key::Escape {
-            return Outcome::Back;
+            return self.leave();
         }
         self.keys = true;
-        let out = match self.id {
-            GameId::Digits => self.digits_key(key),
-            GameId::Groups => self.groups_key(key),
-            GameId::Lexis => self.lexis_key(key),
-            GameId::Pulse => self.pulse_key(key),
-            GameId::Chrono => self.chrono_key(key),
-            GameId::Dial => self.dial_key(key, shift),
-            GameId::Verdict => self.verdict_key(key),
-            GameId::Trivia => self.trivia_key(key),
+        let out = match &self.game {
+            Game::Run(_) => self.run_key(key, shift),
+            Game::Score => self.score_key(key),
+            Game::Drills => self.drills_key(key),
+            Game::Groups(_) => self.groups_key(key),
+            Game::Lexis(_) => self.lexis_key(key),
+            Game::Pulse(_) => self.pulse_key(key),
+            Game::Chrono(_) => self.chrono_key(key),
+            Game::Trivia(_) => self.trivia_key(key),
         };
         self.record();
         // The cursor shows from the first key on, so even an unused key draws once.
@@ -799,7 +940,9 @@ impl Session {
     /// there is something new to draw.
     pub fn tick(&mut self, ms: u32) -> bool {
         let mut changed = self.settle(ms);
-        if !self.finished() {
+        if let Game::Run(run) = &mut self.game {
+            changed |= run.tick(ms);
+        } else if self.half_played() {
             let before = self.elapsed_ms / 1000;
             self.elapsed_ms += ms as u64;
             changed |= self.elapsed_ms / 1000 != before;
@@ -834,17 +977,24 @@ impl Session {
         self.glide = Default::default();
     }
 
-    /// Write the result down once, the moment the game is finished.
+    /// Write down what was just answered or finished, once.
     fn record(&mut self) {
-        if self.recorded {
-            return;
-        }
-        let Some(result) = self.result() else { return };
-        self.recorded = true;
-        if let Some(path) = &self.store
-            && let Err(e) = state::record(path, self.date, self.id, &result)
-        {
-            eprintln!("livae: game result not saved to {}: {e}", path.display());
+        let written = match &mut self.game {
+            Game::Run(run) => {
+                let Some(round) = run.settle(self.date) else { return };
+                self.log.add(round.clone());
+                self.store.as_deref().map(|path| state::record_round(path, self.date, round))
+            }
+            _ => {
+                let (Some(result), Place::Game(id)) = (self.result(), self.place) else { return };
+                if !self.log.set(self.date, id, &result) {
+                    return;
+                }
+                self.store.as_deref().map(|path| state::record(path, self.date, id, &result))
+            }
+        };
+        if let Some(Err(e)) = written {
+            eprintln!("livae: game result not saved: {e}");
         }
     }
 }
@@ -855,8 +1005,9 @@ impl Outcome {
         let rank = |o: Outcome| match o {
             Outcome::None => 0,
             Outcome::Redraw => 1,
-            Outcome::Back => 2,
-            Outcome::Dismiss => 3,
+            Outcome::Resize => 2,
+            Outcome::Back => 3,
+            Outcome::Dismiss => 4,
         };
         if rank(other) > rank(self) { other } else { self }
     }

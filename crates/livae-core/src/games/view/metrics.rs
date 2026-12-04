@@ -67,6 +67,22 @@ pub fn width(text: &str, size: f32, weight: Weight, tabular: bool, caps: bool) -
     units as f32 * size / 1000.0 + tracking
 }
 
+/// How many lines `text` takes in a box `room` wide, broken at spaces as both apps do.
+pub fn lines(text: &str, room: f32, size: f32, weight: Weight) -> usize {
+    let w = |t: &str| width(t, size, weight, false, false);
+    let space = w(" ");
+    let (mut lines, mut used) = (1, 0.0);
+    for word in text.split(' ').map(w) {
+        if used > 0.0 && used + space + word > room {
+            lines += 1;
+            used = word;
+        } else {
+            used += if used > 0.0 { space + word } else { word };
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +105,9 @@ mod tests {
         // What the games write beyond ASCII is known too, and anything else gets a middling width.
         assert!(w("\u{00D7}") > 0.0 && w("\u{2212}") > 0.0 && w("\u{00B0}") > 0.0);
         assert_eq!(w("\u{4E2D}"), 600.0);
+        // Lines break at spaces, and a word wider than the box keeps its own line.
+        let one = w("word") / 100.0;
+        assert_eq!((lines("word word word", one * 2.2, 10.0, Weight::Regular), lines("word", one / 2.0, 10.0, Weight::Regular), lines("", 9.0, 10.0, Weight::Regular)), (2, 1, 1));
         // A sanity anchor: "Snooze 15m" in the button style is about 75 points wide.
         let snooze = width("Snooze 15m", 14.0, Weight::Medium, false, false);
         assert!((60.0..90.0).contains(&snooze), "{snooze}");

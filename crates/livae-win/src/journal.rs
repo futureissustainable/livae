@@ -4,9 +4,9 @@
 //! today's entry. Entries are written by `livae_core::journal` in Vesper's format, so the Obsidian file stays one
 //! journal. While Vesper still runs, Livae never asks on its own; opening it from the tray still works.
 //!
-//! Between the top row and the note sits "Today's game": eight tiles (`[journal] games`). A tile opens its game in
-//! place of the note, in the same panel; the game's layout and rules come from `livae_core::games` and are drawn by
-//! `crate::games`. The note's text, rating and answers wait untouched behind it.
+//! Between the top row and the note sits one card, the day's "Daily Sharp", with "All drills" over it (`[journal]
+//! games`). Either opens in place of the note, in the same panel; the layouts and rules come from `livae_core::games`
+//! and are drawn by `crate::games`. The note's text, rating and answers wait untouched behind it.
 //!
 //! The panel is drawn with Direct2D. The note is a native multi-line EDIT (IME, selection, undo) on a black page:
 //! GDI controls draw opaque only outside DWM's glass, so this one window gives up the glass frame. Behind the panel,
@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
 use livae_core::field::Field;
-use livae_core::games::view::{self as gview, Key as GameKey, Outcome, Session};
-use livae_core::games::{self, GameId};
+use livae_core::games::sharp::Card;
+use livae_core::games::view::{self as gview, Key as GameKey, Outcome, Place, Session};
+use livae_core::games;
 use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_COLORS, DAY_LABELS, MIN_CHARS};
 use livae_core::settings::Habit;
 use livae_core::tokens::{self, color::dark};
@@ -123,8 +124,8 @@ enum Notice {
 enum Focus {
     Note,
     Rating(usize),
-    /// A tile of the games picker (arrows move inside it); also where the keyboard is while that game shows.
-    Game(GameId),
+    /// The day's card or "All drills" (arrows move between them); also where the keyboard is while a game shows.
+    Game(Place),
     Habit(usize),
     Add,
     Name,
@@ -136,7 +137,7 @@ enum Focus {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hit {
     Rating(usize),
-    Game(GameId),
+    Game(Place),
     Habit(usize),
     Add,
     Name,
@@ -154,7 +155,7 @@ enum Item {
 /// Where everything goes, in DIPs from the panel's top left.
 struct Layout {
     h: f32,
-    /// Where "Today's game" and its tiles start; None with the games turned off.
+    /// Where "Today's game" and its card start; None with the games turned off.
     picker_y: Option<f32>,
     note_y: f32,
     lift: f32,
@@ -200,16 +201,16 @@ struct Ui {
     /// The window in front before the prompt; it gets the keyboard back when the prompt closes.
     prev: HWND,
     h: f32,
-    /// The game last opened from the picker; it shows instead of the note while `in_game`.
+    /// The day's games, once opened; they show instead of the note while `in_game`.
     game: Option<Session>,
     in_game: bool,
     game_clock: Instant,
     /// The game's clock runs at the frame pace now.
     game_fast: bool,
-    /// Today's finished games, for the picker's checks and scores.
-    results: Vec<(GameId, String)>,
-    /// The picker tile under the pointer.
-    hover: Option<GameId>,
+    /// What the day's card shows.
+    today: Card,
+    /// What of the card and its link is under the pointer.
+    hover: Option<Place>,
     /// WM_MOUSELEAVE is asked for.
     tracking: bool,
     /// Where the note's panel rests (pixels), and the work area it was centred in: a game's panel is centred there too.
@@ -276,9 +277,9 @@ fn picker_y() -> Option<f32> {
     games_on().then_some(PAD_TOP + TOP_ROW + PICKER_GAP)
 }
 
-/// The picker tile at (x, y) of the note's panel.
-fn picker_at(x: f32, y: f32) -> Option<GameId> {
-    match gview::picker(INNER, &[], None, None).action_at(x - PAD_X, y - picker_y()?) {
+/// The card or the link over it at (x, y) of the note's panel.
+fn picker_at(x: f32, y: f32) -> Option<Place> {
+    match gview::picker(INNER, &Card::default(), None, None).action_at(x - PAD_X, y - picker_y()?) {
         Some(gview::Action::Open(g)) => Some(g),
         _ => None,
     }
@@ -587,7 +588,7 @@ fn build() -> Ui {
         in_game: false,
         game_clock: Instant::now(),
         game_fast: false,
-        results: Vec::new(),
+        today: Card::default(),
         hover: None,
         tracking: false,
         origin: POINT::default(),
@@ -672,7 +673,7 @@ impl Ui {
         self.editing = None;
         self.notice = Notice::None;
         self.focus = Focus::Note;
-        // A prompt always opens on the note; a game half played today waits behind its tile.
+        // A prompt always opens on the note; a game half played today goes on when it is opened again.
         if self.in_game {
             self.in_game = false;
             unsafe {
@@ -684,7 +685,7 @@ impl Ui {
             self.game = None;
         }
         self.hover = None;
-        self.results = games::state::results(&games_store(), today);
+        self.today = Card::load(&games_store(), today);
         let keys = keys(&habits());
         let saved = (mode == Mode::Edit).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
         if let Some(note) = self.draft.prepare(saved, today, &keys) {
@@ -831,7 +832,7 @@ impl Ui {
             Focus::Game(g) if self.panel_focused() => Some(g),
             _ => None,
         };
-        let picker = l.picker_y.map(|y| (y, gview::picker(INNER, &self.results, self.hover, cursor)));
+        let picker = l.picker_y.map(|y| (y, gview::picker(INNER, &self.today, self.hover, cursor)));
         let entry = self.entry();
         let keys = keys(&habits());
         let habits = habits();
@@ -871,7 +872,7 @@ impl Ui {
                 }
             }
 
-            // Today's game: eight tiles, two across.
+            // Today's game: one card.
             if let Some((y, scene)) = &picker {
                 crate::games::draw(c, scene, PAD_X, *y, 1.0);
             }
@@ -1046,8 +1047,8 @@ impl Ui {
         }
         let mut stops = vec![Focus::Rating(self.draft.day.unwrap_or(0))];
         if games_on() {
-            // The picker is one stop, on the game last opened (or the first).
-            stops.push(Focus::Game(self.game.as_ref().map_or(GameId::Digits, Session::id)));
+            // The card is the stop; the arrows reach "All drills".
+            stops.push(Focus::Game(Place::Sharp));
         }
         stops.push(Focus::Note);
         stops.extend((0..habits().len()).map(Focus::Habit));
@@ -1214,15 +1215,16 @@ impl Ui {
         RECT { left: note.left.min(x), top: note.top.min(y), right: note.right.max(x + w), bottom: note.bottom.max(y + h) }
     }
 
-    /// Show `id` in place of the note. The note's text, rating and answers stay as they are, behind the game; a
-    /// game of today that was left unfinished goes on where it stopped.
-    fn open_game(&mut self, id: GameId) {
+    /// Show `place` in place of the note. The note's text, rating and answers stay as they are, behind it; a game of
+    /// today that was left unfinished goes on where it stopped.
+    fn open_game(&mut self, place: Place) {
         if self.editing.is_some() {
             self.finish_edit(true, false);
         }
         let today = self.date;
-        if !self.game.as_ref().is_some_and(|g| g.id() == id && g.date() == today && !g.finished()) {
-            self.game = Some(Session::new(id, today).with_store(games_store()));
+        match &mut self.game {
+            Some(g) if g.date() == today => g.open(place),
+            game => *game = Some(Session::new(place, today, Some(games_store()))),
         }
         let dismiss = match self.mode {
             Mode::Due => format!("Snooze {}m", config::get().journal.snooze_min.max(1)),
@@ -1232,7 +1234,7 @@ impl Ui {
             g.set_dismiss(&dismiss);
         }
         self.in_game = true;
-        self.focus = Focus::Game(id);
+        self.focus = Focus::Game(place);
         self.hover = None;
         self.game_clock = Instant::now();
         self.game_fast = false;
@@ -1246,14 +1248,14 @@ impl Ui {
         self.place();
     }
 
-    /// Back to the note, exactly as it was left; the picker now shows what was finished.
+    /// Back to the note, exactly as it was left; the card now shows what was played.
     fn close_game(&mut self) {
         if let Some(g) = &mut self.game {
             g.pause();
         }
         self.in_game = false;
         self.focus = Focus::Note;
-        self.results = games::state::results(&games_store(), self.date);
+        self.today = Card::load(&games_store(), self.date);
         unsafe {
             let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
             let _ = ShowWindow(self.note, SW_SHOWNA);
@@ -1306,7 +1308,7 @@ impl Ui {
             }
             return None;
         }
-        // On the picker: the arrows move between the tiles, Space or Enter opens the game.
+        // On the card: the arrows move between it and "All drills", Space or Enter opens.
         if let Focus::Game(g) = self.focus {
             let step = match vk {
                 VK_LEFT => Some((-1, 0)),
@@ -1316,7 +1318,7 @@ impl Ui {
                 _ => None,
             };
             if let Some((dx, dy)) = step {
-                self.focus = Focus::Game(gview::picker_step(g, dx, dy));
+                self.focus = Focus::Game(gview::picker_step(dx, dy));
                 self.paint();
                 return None;
             }
@@ -1494,6 +1496,8 @@ impl Ui {
         match outcome {
             Outcome::None => {}
             Outcome::Redraw => self.paint(),
+            // Another page, perhaps of another height.
+            Outcome::Resize => self.place(),
             Outcome::Back => self.close_game(),
             Outcome::Dismiss => app::on_main(escape),
         }
@@ -1594,7 +1598,7 @@ impl Ui {
                 self.paint();
                 Some(LRESULT(0))
             }
-            // Over the picker: the tile under the pointer lights up.
+            // Over the card or its link: what is under the pointer lights up.
             WM_MOUSEMOVE => {
                 self.track_leave();
                 let (x, y) = ((lparam.0 & 0xFFFF) as i16 as f32 / self.scale, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale);
@@ -1957,11 +1961,11 @@ pub fn show_test(fixture: Option<PathBuf>) {
     show();
 }
 
-/// `--game <id>` with `--journal`: the test note opens straight on that game.
-pub fn show_game_test(id: GameId) {
+/// `--game <id>` with `--journal`: the test note opens straight on that page.
+pub fn show_game_test(place: Place) {
     with(|u| {
         if u.showing {
-            u.open_game(id);
+            u.open_game(place);
         }
     });
 }
@@ -2042,13 +2046,10 @@ pub fn dump() -> String {
         let ratings: Vec<String> = DAY_LABELS.iter().enumerate().map(|(i, l)| if u.draft.day == Some(i) { format!("[{l}]") } else { l.to_string() }).collect();
         let _ = writeln!(s, "ratings {}", ratings.join(" "));
         let _ = writeln!(s, "games {}", if games_on() { "on" } else { "off" });
-        for (game, result) in &u.results {
-            let _ = writeln!(s, "game-done {}\t{result}", game.id());
-        }
+        let _ = writeln!(s, "sharp played {} score {:?} calibration {:?}", u.today.played, u.today.score, u.today.calibration);
         if let Some(g) = u.game.as_ref().filter(|_| u.in_game) {
             let (w, h) = g.size();
-            let _ = writeln!(s, "view game {} {w}x{h} zoom {}", g.id().id(), u.zoom());
-            let _ = writeln!(s, "game-result {}", g.result().unwrap_or_else(|| "-".into()));
+            let _ = writeln!(s, "view game {} {w}x{h} zoom {}", g.place().id(), u.zoom());
             for text in g.scene().texts() {
                 let _ = writeln!(s, "game-text {text}");
             }

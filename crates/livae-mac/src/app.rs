@@ -733,9 +733,9 @@ fn start(mtm: MainThreadMarker, delegate: &AppDelegate) {
     if args.iter().any(|a| a == "--year") {
         crate::year::show_test(&args);
     }
-    // `--game <id>` (digits, groups, lexis, pulse, chrono, dial, verdict, trivia) opens the test note too, then that
-    // game in it.
-    let game = args.iter().position(|a| a == "--game").and_then(|i| args.get(i + 1)).and_then(|id| livae_core::games::GameId::from_id(id));
+    // `--game <id>` (sharp, drills, flaw, dial, verdict, digits, groups, lexis, pulse, chrono, trivia) opens the test
+    // note too, then that page in it.
+    let game = args.iter().position(|a| a == "--game").and_then(|i| args.get(i + 1)).and_then(|id| livae_core::games::view::Place::from_id(id));
     let journal = args.iter().position(|a| a == "--journal");
     if journal.is_some() || game.is_some() {
         crate::journal::show_test(journal.and_then(|i| args.get(i + 1)).filter(|a| !a.starts_with("--")).map(std::path::PathBuf::from));

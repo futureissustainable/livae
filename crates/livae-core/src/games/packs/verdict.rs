@@ -1,237 +1,472 @@
-//! Verdict's duels: two things, one question, an answer most people get wrong on instinct. Values are the settled
-//! or official figure (rounded as shown); years BC and "years ago" are negative so the earlier one is the smaller.
+//! Verdict's duels. Each is one small design drawn twice, and the two sides differ in one thing only, so there is a
+//! right answer and a right reason. A side is 246 x 294 points; its text keeps 16 from the edges.
 
-use crate::games::verdict::{Duel, Kind, Kind::*, Side};
-use crate::games::Topic::{self, *};
+use crate::games::verdict::{Duel, Reason, ART};
+use crate::games::view::{Align, Color, Scene, Style, Weight, ACTION, AMBER, BLUE, GREEN, INK, RED, SECONDARY, SURFACE, SURFACE_HOVER, SURFACE_STRONG, TERTIARY, TEXT, YELLOW};
+use Reason::{Clarity, Contrast, Hierarchy, Proportion};
+use Weight::{Medium, Regular};
 
-const fn s(topic: Topic, title: &'static str, sub: &'static str, value: f64, shown: &'static str) -> Side {
-    Side { topic, title, sub, value, shown }
+const X: f32 = 16.0;
+const W: f32 = ART.0 - 2.0 * X;
+
+const fn d(q: &'static str, reason: Reason, why: (&'static str, &'static str), art: fn(&mut Scene, bool)) -> Duel {
+    Duel { q, reason, why, art }
 }
 
-const fn d(kind: Kind, q: &'static str, axis: &'static str, a: Side, b: Side, why: &'static str) -> Duel {
-    Duel { q, kind, a, b, axis, why }
+/// Wrapped text from `y` down; `h` is room for its lines.
+fn words(s: &mut Scene, y: f32, h: f32, text: &str, size: f32, weight: Weight, color: Color) {
+    s.paragraph(text, X, y, W, h, Style::new(size, weight, (size * 1.4).round()), color, Align::Left);
+}
+
+/// One line across the side.
+fn line(s: &mut Scene, y: f32, text: &str, size: f32, weight: Weight, color: Color) {
+    s.text(text, X, y, W, (size * 1.5).round(), Style::new(size, weight, 0.0), color, Align::Left);
+}
+
+/// A name on the left, a figure on the right.
+fn row(s: &mut Scene, y: f32, name: &str, figure: &str, size: f32, weight: Weight, color: Color) {
+    line(s, y, name, size, weight, color);
+    s.text(figure, X, y, W, (size * 1.5).round(), Style::new(size, weight, 0.0), color, Align::Right);
+}
+
+/// A button: the lit one, or a quiet one.
+fn button(s: &mut Scene, y: f32, text: &str, lit: bool) {
+    s.fill(X, y, W, 40.0, 20.0, if lit { ACTION } else { SURFACE_HOVER });
+    s.text(text, X, y, W, 40.0, Style::new(14.0, Medium, 0.0), if lit { INK } else { TEXT }, Align::Center);
+}
+
+/// Words that can be pressed, without a button around them.
+fn link(s: &mut Scene, y: f32, text: &str) {
+    s.text(text, X, y, W, 28.0, Style::new(14.0, Regular, 0.0), SECONDARY, Align::Center);
+}
+
+fn field(s: &mut Scene, y: f32, text: &str, edge: Color) {
+    s.fill(X, y, W, 38.0, 7.1, SURFACE);
+    s.stroke(X, y, W, 38.0, 7.1, 1.0, edge);
+    s.text(text, X + 12.0, y, W - 24.0, 38.0, Style::new(14.0, Regular, 0.0), SECONDARY, Align::Left);
+}
+
+/// A headline with a line under it: most duels in words.
+fn pitch(s: &mut Scene, head: &str, sub: &str) {
+    words(s, 78.0, 102.0, head, 24.0, Medium, TEXT);
+    words(s, 194.0, 60.0, sub, 14.0, Regular, SECONDARY);
+}
+
+const EDGE: Color = Color::white(0.15);
+const WOOD: Color = Color::rgb([0x5c, 0x4b, 0x3c]);
+const ROOF: Color = Color::rgb([0x17, 0x18, 0x1a]);
+const GLOW: Color = Color::rgb([0xf6, 0xc6, 0x82]);
+const SAND: Color = Color::rgb([0xd8, 0xcb, 0xb6]);
+
+/// A wooden wall at dusk with its roof, on the ground.
+fn wall(s: &mut Scene, top: f32, bottom: f32) {
+    let sky = Color::rgb([0x1d, 0x1f, 0x23]);
+    s.fill(0.0, 0.0, ART.0, 40.0, 17.0, sky);
+    s.fill(0.0, 20.0, ART.0, bottom - 20.0, 0.0, sky);
+    s.fill(0.0, bottom, ART.0, 4.0, 0.0, Color::rgb([0x2a, 0x2b, 0x2d]));
+    s.fill(28.0, top, 190.0, bottom - top, 0.0, WOOD);
+    for i in 1..24 {
+        let x = 28.0 + i as f32 * 8.0;
+        s.line(x - 0.5, top, x - 0.5, bottom, 1.0, Color::black(0.28));
+    }
+    s.fill(20.0, top - 9.0, 206.0, 9.0, 0.0, ROOF);
+}
+
+fn opening(s: &mut Scene, (x, y, w, h): (f32, f32, f32, f32)) {
+    s.fill(x, y, w, h, 0.0, ROOF);
+    s.fill(x + 2.0, y + 2.0, w - 4.0, h - 4.0, 0.0, GLOW);
 }
 
 pub const DUELS: &[Duel] = &[
-    // Which came first.
-    d(Earlier, "Which is older?", "Began",
-        s(History, "University of Oxford", "England", 1096.0, "c. 1096"), s(History, "Aztec capital", "Tenochtitlan founded", 1325.0, "1325"),
-        "Oxford was over two centuries old when the Aztecs founded their capital. Institutions can outlive empires."),
-    d(Earlier, "Which was patented first?", "Patented",
-        s(Technology, "Fax machine", "Alexander Bain, Scotland", 1843.0, "1843"), s(Technology, "Telephone", "Bell, Boston", 1876.0, "1876"),
-        "Images crossed wires before voices did. The fax only became common once phone lines were everywhere."),
-    d(Earlier, "Which happened first?", "Happened",
-        s(History, "Great Pyramid finished", "Giza, Egypt", -2560.0, "c. 2560 BC"), s(Science, "Last mammoths die out", "Wrangel Island, Arctic", -2000.0, "c. 2000 BC"),
-        "A small herd of mammoths outlived the pyramid's builders by about five centuries on an Arctic island."),
-    d(Earlier, "Which came first?", "First seen",
-        s(Transport, "Electric car at 100 km/h", "La Jamais Contente, France", 1899.0, "1899"), s(Industry, "Ford Model T", "Detroit", 1908.0, "1908"),
-        "Around 1900 electric cars outsold petrol ones in the US. Cheap oil and the electric starter ended their lead."),
-    d(Earlier, "Which came first?", "Year",
-        s(History, "Harvard founded", "Massachusetts", 1636.0, "1636"), s(Science, "Calculus published", "Leibniz, Leipzig", 1684.0, "1684"),
-        "Harvard taught for almost fifty years before the maths behind modern physics and engineering was in print."),
-    d(Earlier, "Which could surgeons do first?", "First done",
-        s(Medicine, "Painless surgery", "Ether, Boston", 1846.0, "1846"), s(Medicine, "Sterile surgery", "Lister's antiseptic method", 1867.0, "1867"),
-        "For twenty years patients slept through operations and then often died of infection from unwashed hands."),
-    d(Earlier, "Which came first?", "Year",
-        s(Medicine, "Smallpox vaccine", "Jenner, England", 1796.0, "1796"), s(Science, "Germ theory proven", "Koch and anthrax", 1876.0, "1876"),
-        "Vaccination worked for eighty years before anyone knew what caused disease. Practice can run ahead of theory."),
-    d(Earlier, "Which came first?", "Year",
-        s(Energy, "Working steam engine", "Newcomen, England", 1712.0, "1712"), s(Physics, "Theory of heat engines", "Carnot, France", 1824.0, "1824"),
-        "Engineers built steam engines for a century before physics could say how efficient one could ever be."),
-    d(Earlier, "Which flew or ran first?", "First run",
-        s(Transport, "Jet aircraft", "Heinkel He 178", 1939.0, "1939"), s(Technology, "Programmable computer", "Zuse Z3, Berlin", 1941.0, "1941"),
-        "Both first ran in Germany, less than two years apart. Jets were carrying airline passengers by 1952."),
-    d(Earlier, "Which came first?", "Year",
-        s(Medicine, "Human heart transplant", "Barnard, Cape Town", 1967.0, "1967"), s(Space, "Moon landing", "Apollo 11", 1969.0, "1969"),
-        "A human heart was replaced before a human stood on the Moon. The patient lived eighteen days."),
-    d(Earlier, "Which came first?", "Year",
-        s(Technology, "Telephone", "Bell's patent", 1876.0, "1876"), s(World, "Prime meridian agreed", "Meridian Conference", 1884.0, "1884"),
-        "People could phone each other before the world agreed where to count time from. Railways forced the issue."),
-    d(Earlier, "Which central bank is older?", "Founded",
-        s(Economy, "Sweden's Riksbank", "Stockholm", 1668.0, "1668"), s(Economy, "Bank of England", "London", 1694.0, "1694"),
-        "The Riksbank is the oldest central bank still running. It also funds the economics prize in Nobel's memory."),
-    d(Earlier, "Which came first?", "Year",
-        s(Economy, "Income tax in Britain", "To pay for war with France", 1799.0, "1799"), s(Transport, "Steam locomotive", "Trevithick, Wales", 1804.0, "1804"),
-        "Income tax began as a temporary war measure. It was dropped in 1816 and came back for good in 1842."),
-    d(Earlier, "Which came first?", "Year",
-        s(Economy, "Paper money", "Song dynasty China", 1024.0, "c. 1024"), s(History, "Magna Carta", "England", 1215.0, "1215"),
-        "China's state issued banknotes centuries before Europe, and soon discovered inflation by printing too many."),
-    d(Earlier, "Which was built first?", "First made",
-        s(Energy, "Solar cell", "Bell Labs", 1954.0, "1954"), s(Technology, "Microchip", "Kilby, Texas Instruments", 1958.0, "1958"),
-        "Solar panels are older than the microchip. Since the 1970s their price has fallen by more than 99%."),
-    d(Earlier, "Which came first?", "First run",
-        s(Energy, "Electric wind turbine", "Blyth, Scotland", 1887.0, "1887"), s(Industry, "Diesel engine", "Rudolf Diesel, Augsburg", 1897.0, "1897"),
-        "Wind power is older than the diesel engine. It lost to cheap fossil fuel for a century before coming back."),
-    d(Earlier, "Which came first?", "Introduced",
-        s(Economy, "US dollar", "Coinage Act", 1792.0, "1792"), s(Science, "Metric system", "France", 1795.0, "1795"),
-        "The US chose a decimal currency before France adopted the metre. Britain kept 240 pence to the pound until 1971."),
-    d(Earlier, "Which came first?", "Year",
-        s(Technology, "Mobile phone call", "Motorola, New York", 1973.0, "1973"), s(Technology, "IBM PC", "Boca Raton, Florida", 1981.0, "1981"),
-        "The first handheld call was made eight years before the PC. A phone anyone could buy came about a decade after that call."),
-    d(Earlier, "Which is older?", "First appeared",
-        s(Science, "Sharks", "Earliest fossils", -450e6, "450 Myr ago"), s(Science, "Trees", "First forests", -385e6, "385 Myr ago"),
-        "Sharks have survived all five mass extinctions. They were already ancient when the first forests grew."),
-    d(Earlier, "Which came first?", "Year",
-        s(Technology, "Fibre under the Atlantic", "TAT-8 cable", 1988.0, "1988"), s(Technology, "World Wide Web", "Proposed at CERN", 1989.0, "1989"),
-        "The glass cables were laid just before the web existed. Sea cables still carry more than 95% of data between continents."),
-    d(Earlier, "Which came first?", "Year",
-        s(Economy, "Stock exchange", "Amsterdam", 1602.0, "1602"), s(Physics, "Newton's laws of motion", "The Principia", 1687.0, "1687"),
-        "People traded company shares for 85 years before anyone could explain why an apple falls."),
-    d(Earlier, "Which came first?", "Year",
-        s(Technology, "Printing press in Europe", "Gutenberg, Mainz", 1455.0, "c. 1455"), s(World, "Columbus crosses", "Spain to the Bahamas", 1492.0, "1492"),
-        "News of the voyage spread fast because presses already existed. His letter was in print across Europe within months."),
-    d(Earlier, "Which was ready first?", "Ready",
-        s(Energy, "Lithium-ion battery", "On sale from Sony", 1991.0, "1991"), s(Space, "GPS", "Declared fully operational", 1995.0, "1995"),
-        "Both were ready by the mid-1990s. Put together with cheap chips, they made the smartphone possible."),
-    d(Earlier, "Which came first?", "In service",
-        s(Transport, "Jet airliner service", "de Havilland Comet", 1952.0, "1952"), s(Energy, "Nuclear power on a grid", "Obninsk, Soviet Union", 1954.0, "1954"),
-        "Passengers flew by jet two years before any home was lit by a reactor."),
-    d(Earlier, "Which came first?", "Year",
-        s(Transport, "New Zealand frozen meat", "First cargo, sailed to London", 1882.0, "1882"), s(Transport, "Motor car", "Benz, Mannheim", 1886.0, "1886"),
-        "Frozen meat crossed the world before cars existed. Cheap food from far away reshaped European farming."),
-    d(Earlier, "Which was built first?", "Built",
-        s(History, "First Great Wall", "Qin dynasty China", -214.0, "c. 214 BC"), s(History, "Colosseum", "Rome", 80.0, "AD 80"),
-        "The first emperor joined older walls three centuries before Rome built its arena. Most of today's wall dates from after 1368."),
-    d(Earlier, "Which came first?", "Year",
-        s(Science, "Thermometer with a scale", "Fahrenheit", 1724.0, "1724"), s(Science, "Discovery of oxygen", "Priestley, England", 1774.0, "1774"),
-        "Temperature was measured precisely for fifty years before anyone knew what burning actually was."),
-    d(Earlier, "Which came first?", "Year",
-        s(Medicine, "Aspirin on sale", "Bayer, Germany", 1899.0, "1899"), s(Medicine, "Vitamins named", "Casimir Funk", 1912.0, "1912"),
-        "Aspirin sold worldwide before anyone knew vitamins existed. How aspirin works was only found in 1971."),
-    // Which is larger.
-    d(Larger, "Which holds more energy per kilogram?", "Per kilogram",
-        s(Energy, "Lithium-ion battery", "Best cells today", 0.27, "0.27 kWh"), s(Energy, "Petrol", "Burned in an engine", 12.9, "12.9 kWh"),
-        "An electric motor turns about 90% of its energy into motion, a petrol engine about 30%. That closes much of the gap."),
-    d(Larger, "Which country has more people?", "Population",
-        s(World, "Bangladesh", "South Asia", 172e6, "172 million"), s(World, "Russia", "Largest country by area", 144e6, "144 million"),
-        "Bangladesh fits them into an area over a hundred times smaller than Russia's."),
-    d(Larger, "Which country has more people?", "Population",
-        s(World, "Pakistan", "South Asia", 241e6, "241 million"), s(World, "Brazil", "South America", 212e6, "212 million"),
-        "Pakistan is the fifth most populous country, and about half of its people are under 21."),
-    d(Larger, "Which is larger in area?", "Area",
-        s(World, "Greenland", "Arctic island", 2.17, "2.17 million km²"), s(World, "DR Congo", "Central Africa", 2.34, "2.34 million km²"),
-        "Flat maps stretch everything near the poles. On a common world map Greenland looks as big as all of Africa."),
-    d(Larger, "Which is larger in area?", "Area",
-        s(World, "Africa", "The continent", 30.4, "30.4 million km²"), s(World, "Russia", "The country", 17.1, "17.1 million km²"),
-        "Africa could hold the US, China, India and most of Europe at once. The usual map shrinks it."),
-    d(Larger, "Which economy was larger in 2023?", "Output in a year",
-        s(Economy, "California", "One US state", 3.9, "$3.9 trillion"), s(Economy, "United Kingdom", "A G7 country", 3.4, "$3.4 trillion"),
-        "One state out-produces a G7 country, with 39 million people against 68 million."),
-    d(Larger, "Which exports more of what it makes?", "Exports, share of GDP",
-        s(Economy, "Germany", "2023", 43.0, "43%"), s(Economy, "China", "2023", 19.0, "19%"),
-        "China sells the most abroad in total, but its home market is so large that exports are under a fifth of its economy."),
-    d(Larger, "Which is longer?", "Length",
-        s(Space, "The Sun's diameter", "Edge to edge", 1.39e6, "1.39 million km"), s(Space, "Earth to the Moon", "Average distance", 384_400.0, "384,400 km"),
-        "The Sun is so wide that the Moon's whole orbit around the Earth would fit inside it with room to spare."),
-    d(Larger, "Which is faster?", "Speed",
-        s(Space, "The Space Station", "In orbit", 7.7, "7.7 km/s"), s(Physics, "A rifle bullet", "Leaving the barrel", 0.9, "0.9 km/s"),
-        "Orbit is about speed, not height. Stop moving sideways up there and you fall straight back down."),
-    d(Larger, "Which is faster?", "Speed",
-        s(Space, "Earth around the Sun", "Where you are now", 29.8, "29.8 km/s"), s(Space, "Station around the Earth", "The ISS", 7.7, "7.7 km/s"),
-        "You are moving at about 107,000 km/h around the Sun right now and feel nothing, because the motion is steady."),
-    d(Larger, "Which are there more of?", "Count",
-        s(World, "Trees on Earth", "2015 count", 3.04e12, "3 trillion"), s(Space, "Stars in the Milky Way", "Middle estimate", 2e11, "200 billion"),
-        "That is about 370 trees per person, and roughly half as many as before people began to farm."),
-    d(Larger, "Which number is larger?", "Count",
-        s(Science, "Orders of a card deck", "52 cards", 8.07e67, "8 × 10^67"), s(Physics, "Atoms in the Earth", "All of them", 1.33e50, "1.3 × 10^50"),
-        "Shuffle well and that order has almost surely never existed before. Arrangements grow far faster than things."),
-    d(Larger, "Which are there more of in you?", "Cells",
-        s(Medicine, "Bacteria", "Mostly in the gut", 38e12, "38 trillion"), s(Medicine, "Your own cells", "Mostly red blood cells", 30e12, "30 trillion"),
-        "The old claim of ten bacteria per human cell was wrong. It is close to even, and one trip to the toilet can flip it."),
-    d(Larger, "Which releases more energy?", "Per kilogram",
-        s(Energy, "Uranium-235, split", "One kilogram", 23e6, "23 GWh"), s(Energy, "Coal, burned", "One kilogram", 8.0, "8 kWh"),
-        "That density is why a reactor is refuelled every year or two while a coal plant needs trainloads every day."),
-    d(Larger, "Which killed more people?", "Deaths",
-        s(Medicine, "The 1918 flu", "In two years", 50e6, "about 50 million"), s(History, "The First World War", "Soldiers killed, four years", 10e6, "about 10 million"),
-        "Even the lowest estimates put the flu above every soldier killed in four years of war. It took mostly young adults."),
-    d(Larger, "Which kills more people each year?", "Deaths a year",
-        s(Transport, "Road crashes", "Worldwide", 1.19e6, "1.19 million"), s(Medicine, "Malaria", "Worldwide", 0.61e6, "0.61 million"),
-        "Road deaths are the leading killer of people aged 5 to 29. Nine in ten happen in poorer countries."),
-    d(Larger, "Which is hotter?", "Temperature",
-        s(Physics, "A lightning bolt", "The air in its path", 30_000.0, "30,000 K"), s(Space, "The Sun's surface", "What we see", 5_800.0, "5,800 K"),
-        "For a split second the air in a bolt is five times hotter than the Sun's surface. Its expansion is the thunder."),
-    d(Larger, "Which is hotter?", "Temperature",
-        s(Energy, "Fusion reactor plasma", "ITER's target", 150e6, "150 million K"), s(Space, "The Sun's core", "Where it fuses", 15e6, "15 million K"),
-        "The Sun fuses under crushing pressure. A reactor has none of that, so it must run ten times hotter."),
-    d(Larger, "Which mountain is taller, base to top?", "Base to summit",
-        s(World, "Mauna Kea", "Hawaii, from the sea floor", 10_210.0, "10,210 m"), s(World, "Mount Everest", "From sea level", 8_849.0, "8,849 m"),
-        "Most of Mauna Kea is under the Pacific. Everest is only the highest point above sea level."),
-    d(Larger, "Which is greater?", "Metres",
-        s(World, "Mariana Trench's depth", "Challenger Deep", 10_935.0, "10,935 m"), s(World, "Everest's height", "Above sea level", 8_849.0, "8,849 m"),
-        "Drop Everest into the trench and its peak would still be two kilometres under water."),
-    d(Larger, "Which holds more fresh water?", "Volume",
-        s(World, "Lake Baikal", "One lake in Siberia", 23_600.0, "23,600 km³"), s(World, "The Great Lakes", "All five together", 22_700.0, "22,700 km³"),
-        "Baikal is up to 1.6 km deep and holds about a fifth of all the unfrozen fresh water on the Earth's surface."),
-    d(Larger, "Which is longer?", "Length",
-        s(History, "The Great Wall", "Every section ever built", 21_196.0, "21,196 km"), s(World, "The Earth's diameter", "Through the centre", 12_742.0, "12,742 km"),
-        "The figure counts every branch built over 2,000 years. No single wall of that length ever stood at once."),
-    d(Larger, "Which is longer?", "Length",
-        s(World, "Canada's coastline", "With all its islands", 243_000.0, "243,000 km"), s(World, "Around the Earth", "At the equator", 40_075.0, "40,075 km"),
-        "Coastlines get longer the finer you measure them. Canada's inlets and islands would wrap the Earth six times."),
-    d(Larger, "Which holds more data?", "Size",
-        s(Space, "Apollo's flight software", "Guidance computer", 72.0, "72 KB"), s(Technology, "One phone photo", "Typical JPEG", 3_000.0, "3 MB"),
-        "The software that landed people on the Moon fit in 72 kilobytes. Care mattered more than capacity."),
-    d(Larger, "Which weighs more in total?", "Total mass",
-        s(World, "All people", "8 billion of us", 60.0, "60 Mt of carbon"), s(Science, "All ants", "20 quadrillion of them", 12.0, "12 Mt of carbon"),
-        "Twenty quadrillion ants weigh a fifth of what humanity does. Our livestock outweigh both together."),
-    d(Larger, "Which weighs more in total?", "Total mass",
-        s(Industry, "Farm animals", "Cattle, pigs, sheep", 100.0, "100 Mt of carbon"), s(Science, "Wild mammals", "Whales included", 7.0, "7 Mt of carbon"),
-        "Livestock outweigh every wild mammal on land and sea about fourteen to one. People add another 60."),
-    d(Larger, "Which takes more water to produce?", "Per kilogram",
-        s(Industry, "Beef", "One kilogram", 15_400.0, "15,400 litres"), s(Industry, "Rice", "One kilogram", 2_500.0, "2,500 litres"),
-        "Most of it is rain on the fields that grow the feed. What you eat moves far more water than your tap does."),
-    d(Larger, "Which is faster?", "Speed",
-        s(Medicine, "Fastest nerve signal", "Along a thick nerve", 120.0, "120 m/s"), s(Physics, "Sound in air", "At room temperature", 343.0, "343 m/s"),
-        "Your quickest nerves signal at about 430 km/h. Pain uses far slower fibres, so a stubbed toe takes a moment to hurt."),
-    d(Larger, "Which is denser?", "Density",
-        s(Science, "Water", "At room temperature", 1.0, "1.00 g/cm³"), s(Space, "Saturn", "The planet's average", 0.69, "0.69 g/cm³"),
-        "Saturn is mostly hydrogen and helium. In an ocean big enough to hold it, the planet would float."),
-    d(Larger, "Which takes up more space?", "Volume",
-        s(Economy, "All gold ever mined", "Over 200,000 tonnes", 11_000.0, "about 11,000 m³"), s(Transport, "One supertanker's cargo", "Two million barrels", 318_000.0, "318,000 m³"),
-        "All the gold in history would fill about four Olympic pools. That scarcity is the whole point of it."),
-    d(Larger, "Which gap in time is longer?", "Years apart",
-        s(Science, "Stegosaurus to T. rex", "Two famous dinosaurs", 83e6, "83 million yr"), s(Science, "T. rex to today", "Since the asteroid", 66e6, "66 million yr"),
-        "T. rex lived closer to us than to Stegosaurus. The age of dinosaurs lasted over 160 million years."),
-    d(Larger, "Which gap in time is longer?", "Years apart",
-        s(History, "Pyramid to Cleopatra", "Giza to her birth", 2_491.0, "c. 2,490 years"), s(History, "Cleopatra to Apollo 11", "Her birth to the Moon", 2_037.0, "2,037 years"),
-        "Egypt's history is so long that its last queen lived nearer to the space age than to the pyramids."),
-    d(Larger, "Which grows your money more?", "Money multiplied",
-        s(Economy, "10% a year for 10 years", "High rate, short time", 2.5937, "× 2.59"), s(Economy, "5% a year for 20 years", "Half the rate, twice as long", 2.6533, "× 2.65"),
-        "Half the rate for twice the time still wins. With compounding, time counts for more than rate."),
-    d(Larger, "Which economy was larger in 2023?", "Output in a year",
-        s(Economy, "India", "1.4 billion people", 3.6, "$3.6 trillion"), s(Economy, "United Kingdom", "68 million people", 3.4, "$3.4 trillion"),
-        "India overtook its former ruler around 2022. Per person, the UK still produces about twenty times as much."),
-    d(Larger, "Which has more people?", "Population",
-        s(World, "Greater Tokyo", "One urban area", 37e6, "37 million"), s(World, "Australia", "A whole continent", 27e6, "27 million"),
-        "One urban area holds more people than a country the size of a continent."),
-    d(Larger, "Which gives off more heat for its size?", "Per cubic metre",
-        s(Space, "The Sun's core", "Fusing hydrogen", 276.0, "276 W"), s(Medicine, "A resting person", "About 100 W in all", 1_400.0, "1,400 W"),
-        "The Sun shines by being enormous, not intense. For its volume, its core makes less heat than a compost heap."),
-    d(Larger, "Which is taller?", "Height",
-        s(Space, "Olympus Mons", "Volcano on Mars", 21.9, "21.9 km"), s(World, "Mount Everest", "Above sea level", 8.85, "8.85 km"),
-        "Mars has weak gravity and no moving plates, so one volcano kept growing over the same hot spot."),
-    d(Larger, "Which has the larger genome?", "DNA letters",
-        s(Medicine, "A human", "23 pairs of chromosomes", 3.1e9, "3.1 billion"), s(Science, "Bread wheat", "Three merged ancestors", 17e9, "17 billion"),
-        "Genome size says little about complexity. Wheat carries three whole sets of genes from the grasses it came from."),
-    d(Larger, "Which pumped more oil in 2023?", "Crude oil a day",
-        s(Energy, "United States", "Record output", 12.9, "12.9 million b/d"), s(Energy, "Saudi Arabia", "Holding output back", 9.7, "9.7 million b/d"),
-        "Shale drilling more than doubled US output from 2008 to 2018. No country had ever pumped as much in a year as the US in 2023."),
-    d(Larger, "Which moves faster?", "Speed",
-        s(World, "Ground at the equator", "As the Earth turns", 1_670.0, "1,670 km/h"), s(Transport, "A cruising airliner", "Typical jet", 900.0, "900 km/h"),
-        "Flying west along the equator, a jet cannot keep up with the Sun. Near the poles a walker could."),
-    d(Larger, "Which cost more per kilogram to orbit?", "Launch cost per kg",
-        s(Space, "Space Shuttle", "1981 to 2011", 54_500.0, "$54,500"), s(Space, "Falcon 9", "Commercial list price", 2_700.0, "$2,700"),
-        "A commercial rocket with a reusable booster cut the price about twentyfold. Cheap launches are why satellite internet exists."),
-    d(Larger, "Which is greater?", "Kilometres",
-        s(Science, "Deepest hole drilled", "Kola, Russia", 12.3, "12.3 km"), s(Science, "Thickness of the crust", "Under the continents", 35.0, "about 35 km"),
-        "Twenty years of drilling got a third of the way through the crust. The hole is 23 cm wide."),
-    d(Larger, "Which is farther from London?", "Distance",
-        s(Space, "The Space Station", "Straight up", 400.0, "400 km"), s(World, "Paris", "Across the Channel", 344.0, "344 km"),
-        "Space is close. What is hard is the 28,000 km/h of sideways speed needed to stay up there."),
-    d(Larger, "Which are there more of?", "Alive today",
-        s(Industry, "Chickens", "Worldwide", 26e9, "26 billion"), s(World, "People", "Worldwide", 8.2e9, "over 8 billion"),
-        "The chicken is the most numerous bird on Earth by far. Most live less than seven weeks."),
-    d(Larger, "Which does the world make more of?", "Made each year",
-        s(Industry, "Cement", "For concrete", 4.1, "4.1 billion t"), s(Industry, "Steel", "Crude steel", 1.9, "1.9 billion t"),
-        "Concrete is the most used material after water. Making its cement causes about 8% of the world's CO2."),
+    // Hierarchy: what is read first.
+    d("Which checkout is stronger?", Hierarchy, ("The number you came for is first.", "The total is more than twice as large as the rows under it. On the other card four lines shout equally."), |s, strong| {
+        if strong {
+            line(s, 24.0, "Total, VAT included", 14.0, Regular, SECONDARY);
+            line(s, 46.0, "1,840 EUR", 34.0, Medium, TEXT);
+            row(s, 160.0, "Table", "1,290", 14.0, Regular, SECONDARY);
+            row(s, 186.0, "Delivery", "550", 14.0, Regular, SECONDARY);
+        } else {
+            for (i, (name, figure)) in [("Table", "1,290"), ("Delivery", "550"), ("VAT", "included"), ("Total", "1,840")].into_iter().enumerate() {
+                row(s, 24.0 + i as f32 * 34.0, name, figure, 18.0, Medium, TEXT);
+            }
+        }
+        button(s, 234.0, "Pay", true);
+    }),
+    d("Which message is stronger?", Hierarchy, ("One way forward, and it is the obvious one.", "Three equal buttons ask the reader to compare. The other card has already chosen the usual next step."), |s, strong| {
+        words(s, 36.0, 66.0, "Your offer is ready", 22.0, Medium, TEXT);
+        line(s, 70.0, "Valid until 30 June", 14.0, Regular, SECONDARY);
+        button(s, 138.0, "Open the offer", true);
+        if strong {
+            link(s, 190.0, "Download as PDF");
+            link(s, 222.0, "Send to a colleague");
+        } else {
+            button(s, 186.0, "Download as PDF", true);
+            button(s, 234.0, "Send to a colleague", true);
+        }
+    }),
+    d("Which product card is stronger?", Hierarchy, ("Name, then price, then the rest.", "Size and tone put the facts in order. With one size for all, the eye has to read every line."), |s, strong| {
+        s.fill(X, 16.0, W, 110.0, 10.0, WOOD);
+        s.fill(X + 60.0, 62.0, 94.0, 10.0, 2.0, SAND);
+        s.fill(X + 68.0, 72.0, 6.0, 42.0, 0.0, SAND);
+        s.fill(X + 140.0, 72.0, 6.0, 42.0, 0.0, SAND);
+        if strong {
+            line(s, 140.0, "Oak table", 24.0, Medium, TEXT);
+            line(s, 178.0, "1,290 EUR", 18.0, Medium, TEXT);
+            line(s, 220.0, "Solid oak, 200 x 90 cm", 14.0, Regular, TERTIARY);
+            line(s, 242.0, "Ships in two weeks", 14.0, Regular, TERTIARY);
+        } else {
+            for (i, text) in ["Oak table", "1,290 EUR", "Solid oak, 200 x 90 cm", "Ships in two weeks"].into_iter().enumerate() {
+                line(s, 144.0 + i as f32 * 30.0, text, 17.0, Regular, TEXT);
+            }
+        }
+    }),
+    d("Which overview is stronger?", Hierarchy, ("One number leads, the others explain it.", "Four tiles of one size leave the question open: which of these should I act on?"), |s, strong| {
+        if strong {
+            line(s, 28.0, "Leads this week", 14.0, Regular, SECONDARY);
+            line(s, 50.0, "48", 64.0, Medium, TEXT);
+            line(s, 146.0, "12 more than last week", 14.0, Regular, GREEN);
+            row(s, 204.0, "Cost of a lead", "41 EUR", 14.0, Regular, SECONDARY);
+            row(s, 232.0, "Offers sent", "19", 14.0, Regular, SECONDARY);
+        } else {
+            for (i, (name, figure)) in [("Leads", "48"), ("Last week", "36"), ("Cost of a lead", "41"), ("Offers sent", "19")].into_iter().enumerate() {
+                let (x, y) = (X + (i % 2) as f32 * 111.0, 40.0 + (i / 2) as f32 * 111.0);
+                s.fill(x, y, 103.0, 103.0, 10.0, SURFACE);
+                s.text(figure, x, y + 22.0, 103.0, 36.0, Style::new(26.0, Medium, 0.0), TEXT, Align::Center);
+                s.text(name, x, y + 62.0, 103.0, 20.0, Style::new(13.0, Regular, 0.0), SECONDARY, Align::Center);
+            }
+        }
+    }),
+    d("Which email gets an answer?", Hierarchy, ("The question is the first line.", "Someone who reads only one line still knows what to do, and by when. The reasons can wait."), |s, strong| {
+        let (ask, rest) = ("Can you approve the drawings by Friday?", "The factory has a free slot from Monday. If we miss it, the next one is in five weeks.");
+        if strong {
+            words(s, 40.0, 78.0, ask, 18.0, Medium, TEXT);
+            words(s, 128.0, 100.0, rest, 15.0, Regular, SECONDARY);
+        } else {
+            words(s, 40.0, 190.0, &format!("{rest} {ask}"), 15.0, Regular, SECONDARY);
+        }
+    }),
+    d("Which price list is stronger?", Hierarchy, ("It says where most people end up.", "One plan is lit and named, so the other two become a step down and a step up."), |s, strong| {
+        for (i, (name, price)) in [("Basic", "9 EUR"), ("Team", "19 EUR"), ("Company", "49 EUR")].into_iter().enumerate() {
+            let lit = strong && i == 1;
+            let y = [28.0, 106.0, 198.0][i];
+            let h = if i == 1 { 80.0 } else { 66.0 };
+            s.fill(X, y, W, h, 11.0, if lit { ACTION } else { SURFACE_HOVER });
+            let ink = if lit { INK } else { TEXT };
+            s.text(name, X + 14.0, y + if lit { 12.0 } else { 0.0 }, 120.0, if lit { 26.0 } else { h }, Style::new(16.0, Medium, 0.0), ink, Align::Left);
+            s.text(price, X, y, W - 14.0, h, Style::new(16.0, Medium, 0.0), ink, Align::Right);
+            if lit {
+                s.text("Most teams choose this", X + 14.0, y + 40.0, 150.0, 24.0, Style::new(12.0, Regular, 0.0), ink, Align::Left);
+            }
+        }
+    }),
+    d("Which poster is stronger?", Hierarchy, ("What, when, where, in that order of size.", "From across the street you read the first line, from the door the second, at the wall the rest."), |s, strong| {
+        let parts = [("Open house", 38.0, 64.0), ("Saturday, 10 to 16", 20.0, 140.0), ("Lindenweg 12, Graz", 14.0, 180.0), ("Coffee is on us", 14.0, 204.0)];
+        for (i, (text, size, y)) in parts.into_iter().enumerate() {
+            if strong {
+                line(s, y, text, size, if i < 2 { Medium } else { Regular }, if i < 2 { TEXT } else { SECONDARY });
+            } else {
+                line(s, 76.0 + i as f32 * 38.0, text, 19.0, Medium, TEXT);
+            }
+        }
+    }),
+    d("Which list is stronger?", Hierarchy, ("Two headings sort five tasks.", "You see at once what is for today. In the flat list you have to read each date."), |s, strong| {
+        let tasks = [("Call the crane company", "today"), ("Send the offer", "today"), ("Order the windows", "Friday"), ("Book the truck", "Friday"), ("Pay the architect", "Monday")];
+        if strong {
+            for (i, (text, _)) in tasks.into_iter().enumerate() {
+                line(s, [52.0, 80.0, 162.0, 190.0, 218.0][i], text, 15.0, Regular, TEXT);
+            }
+            line(s, 24.0, "Today", 13.0, Medium, YELLOW);
+            line(s, 134.0, "This week", 13.0, Medium, TERTIARY);
+        } else {
+            for (i, (text, when)) in tasks.into_iter().enumerate() {
+                words(s, 24.0 + i as f32 * 48.0, 44.0, &format!("{text}, {when}"), 15.0, Regular, TEXT);
+            }
+        }
+    }),
+    d("Which notification is stronger?", Hierarchy, ("The news is the headline.", "Who sent it and when is small print. The other card spends its largest line on saying that there is a message."), |s, strong| {
+        s.fill(X, 84.0, W, 126.0, 17.0, SURFACE_HOVER);
+        let (big, small) = if strong { ("Delivery moved to Tuesday", "From the crane company, 14:20") } else { ("You have a new message", "Crane company: delivery moved to Tuesday, 14:20") };
+        s.paragraph(big, X + 16.0, 100.0, W - 32.0, 50.0, Style::new(17.0, Medium, 24.0), TEXT, Align::Left);
+        s.paragraph(small, X + 16.0, 154.0, W - 32.0, 36.0, Style::new(13.0, Regular, 18.0), SECONDARY, Align::Left);
+    }),
+    d("Which plan page is stronger?", Hierarchy, ("The steps are numbered and the current one is open.", "The detail shows only where you are. Four open paragraphs make every step look like now."), |s, strong| {
+        let steps = [("1  Plan", "Choose the rooms with us."), ("2  Permit", "We file the papers for you."), ("3  Build", "Fourteen weeks in the hall."), ("4  Deliver", "Set up in one day.")];
+        let mut y = 30.0;
+        for (i, (name, text)) in steps.into_iter().enumerate() {
+            let now = i == 1;
+            line(s, y, name, if strong && now { 20.0 } else { 16.0 }, Medium, if !strong || now { TEXT } else { TERTIARY });
+            if strong && !now {
+                y += 44.0;
+            } else {
+                line(s, y + 30.0, text, 14.0, Regular, SECONDARY);
+                y += if strong { 78.0 } else { 62.0 };
+            }
+        }
+    }),
+    // Contrast: what stands apart from what.
+    d("Which dialog is stronger?", Contrast, ("One action is lit.", "Grey on grey reads as switched off, and both buttons look the same."), |s, strong| {
+        words(s, 64.0, 56.0, "Send the contract to Anna?", 19.0, Medium, TEXT);
+        if strong {
+            button(s, 150.0, "Send", true);
+            link(s, 200.0, "Not yet");
+        } else {
+            for (y, text) in [(150.0, "Send"), (198.0, "Not yet")] {
+                s.fill(X, y, W, 40.0, 20.0, Color::rgb([0x2c, 0x2d, 0x2f]));
+                s.text(text, X, y, W, 40.0, Style::new(14.0, Medium, 0.0), Color::rgb([0x77, 0x79, 0x7e]), Align::Center);
+            }
+        }
+    }),
+    d("Which page is stronger?", Contrast, ("You can read it without trying.", "Dim text looks calm in a mock-up and tires the eye in use. Quiet is a tone lower, not six."), |s, strong| {
+        line(s, 40.0, "Before we start", 20.0, Medium, TEXT);
+        words(s, 82.0, 170.0, "Please clear a lane four metres wide from the road to the slab. The truck needs it for about two hours, and the crane stands beside it.", 15.0, Regular, if strong { SECONDARY } else { Color::white(0.24) });
+    }),
+    d("Which cover is stronger?", Contrast, ("The title has its own dark ground.", "White on a bright picture disappears wherever the picture is light. A shade under the text fixes every photo."), |s, strong| {
+        s.fill(0.0, 0.0, ART.0, ART.1, 17.0, SAND);
+        s.fill(40.0, 60.0, 166.0, 100.0, 0.0, Color::rgb([0xe9, 0xe0, 0xd0]));
+        s.fill(64.0, 84.0, 40.0, 50.0, 0.0, Color::rgb([0xc2, 0xb2, 0x98]));
+        s.fill(142.0, 84.0, 40.0, 76.0, 0.0, Color::rgb([0xc2, 0xb2, 0x98]));
+        if strong {
+            let shade = Color::rgb([0x2c, 0x29, 0x25]);
+            s.fill(0.0, 176.0, ART.0, ART.1 - 196.0, 0.0, shade);
+            s.fill(0.0, 200.0, ART.0, ART.1 - 200.0, 17.0, shade);
+        }
+        words(s, 196.0, 66.0, "Living in a garden, all year", 22.0, Medium, Color::white(1.0));
+    }),
+    d("Which chart makes its point?", Contrast, ("One bar is lit, the others step back.", "Five colours say five things are important. One colour says: look here."), |s, strong| {
+        line(s, 28.0, "Friday brings the most leads", 15.0, Medium, TEXT);
+        let paint = [BLUE, AMBER, GREEN, RED, YELLOW];
+        for (i, (name, h)) in [("M", 70.0), ("T", 84.0), ("W", 62.0), ("T", 90.0), ("F", 150.0)].into_iter().enumerate() {
+            let x = X + i as f32 * 44.0;
+            let color = if !strong { paint[i] } else if i == 4 { ACTION } else { SURFACE_STRONG };
+            s.fill(x, 240.0 - h, 36.0, h, 4.0, color);
+            s.text(name, x, 246.0, 36.0, 20.0, Style::new(13.0, Regular, 0.0), SECONDARY, Align::Center);
+        }
+    }),
+    d("Which form helps more?", Contrast, ("The field in trouble stands out.", "A red edge and a red line lead straight to it. In one grey, the whole form looks fine."), |s, strong| {
+        let bad = if strong { RED } else { EDGE };
+        line(s, 40.0, "Name", 14.0, Regular, TEXT);
+        field(s, 64.0, "Ana Pop", EDGE);
+        line(s, 122.0, "Phone", 14.0, Regular, TEXT);
+        field(s, 146.0, "0744 12", bad);
+        line(s, 188.0, "Four digits are missing", 13.0, Regular, if strong { RED } else { TERTIARY });
+        button(s, 230.0, "Send", true);
+    }),
+    d("Which choice is clearer to the eye?", Contrast, ("The chosen one changes colour, not shade.", "A slightly lighter grey is gone on a bright day or a cheap screen."), |s, strong| {
+        line(s, 30.0, "Facade", 14.0, Regular, SECONDARY);
+        for (i, name) in ["Larch", "Dark thermowood", "Metal"].into_iter().enumerate() {
+            let y = 62.0 + i as f32 * 64.0;
+            let on = i == 1;
+            let lit = strong && on;
+            s.fill(X, y, W, 54.0, 11.0, if lit { ACTION } else if on { Color::white(0.085) } else { SURFACE });
+            s.text(name, X + 16.0, y, W - 32.0, 54.0, Style::new(15.0, Medium, 0.0), if lit { INK } else { TEXT }, Align::Left);
+        }
+    }),
+    d("In which text do you find the link?", Contrast, ("The link looks like a link.", "It is brighter and underlined. If it has the colour of the sentence, only luck finds it."), |s, strong| {
+        words(s, 78.0, 66.0, "The plot must be reachable for a truck of 16.5 m.", 15.0, Regular, SECONDARY);
+        let text = "See what the truck needs";
+        line(s, 152.0, text, 15.0, if strong { Medium } else { Regular }, if strong { Color::white(1.0) } else { SECONDARY });
+        if strong {
+            let w = Style::new(15.0, Medium, 0.0).width(text);
+            s.line(X, 174.0, X + w, 174.0, 1.0, Color::white(0.7));
+        }
+    }),
+    d("Which sale price is stronger?", Contrast, ("Old is faded, new is bright.", "Both prices in one tone make the buyer work out which one counts."), |s, strong| {
+        line(s, 70.0, "Oak table", 18.0, Medium, TEXT);
+        let old = if strong { TERTIARY } else { TEXT };
+        line(s, 108.0, "1,490 EUR", 26.0, Medium, old);
+        if strong {
+            s.line(X, 128.0, X + Style::new(26.0, Medium, 0.0).width("1,490 EUR"), 128.0, 1.5, TERTIARY);
+        }
+        line(s, 152.0, "1,290 EUR", 26.0, Medium, if strong { GREEN } else { TEXT });
+    }),
+    d("Which calendar is stronger?", Contrast, ("Today is the only light spot.", "A thin ring in the same grey has to be looked for. Today should find you."), |s, strong| {
+        line(s, 28.0, "December", 17.0, Medium, TEXT);
+        for i in 0..28 {
+            let (x, y) = (X + (i % 7) as f32 * 31.0, 76.0 + (i / 7) as f32 * 46.0);
+            let today = i == 10;
+            if today && strong {
+                s.fill(x, y, 28.0, 28.0, 14.0, ACTION);
+            } else if today {
+                s.stroke(x, y, 28.0, 28.0, 14.0, 1.0, Color::white(0.12));
+            }
+            s.text((i + 1).to_string(), x, y, 28.0, 28.0, Style::new(13.0, if today && strong { Medium } else { Regular }, 0.0), if today && strong { INK } else { SECONDARY }, Align::Center);
+        }
+    }),
+    // Clarity: whether the words say it.
+    d("Which headline is stronger?", Clarity, ("It says what you will see.", "You can check \"every invoice that is late\". You cannot check \"reinvent\"."), |s, strong| {
+        if strong {
+            pitch(s, "See every invoice that is late.", "Connect your bank. The list is ready in two minutes.");
+        } else {
+            pitch(s, "Reinvent how your finance team works.", "One intelligent platform for modern, connected teams.");
+        }
+    }),
+    d("Which question is safer to answer?", Clarity, ("The buttons say what they do.", "Read only the buttons: \"Delete 3 photos\" still makes sense, \"OK\" does not."), |s, strong| {
+        let (q, yes, no) = if strong { ("Delete 3 photos?", "Delete 3 photos", "Keep them") } else { ("Are you sure?", "OK", "Cancel") };
+        line(s, 72.0, q, 20.0, Medium, TEXT);
+        button(s, 146.0, yes, true);
+        button(s, 194.0, no, false);
+    }),
+    d("Which error message is stronger?", Clarity, ("What happened, and what to do now.", "A code helps the maker. \"Try another card\" helps the person who wants to pay."), |s, strong| {
+        if strong {
+            pitch(s, "Your bank declined the card.", "Nothing was charged. Try another card, or call your bank.");
+        } else {
+            pitch(s, "Something went wrong.", "Error 402. The request could not be processed at this time.");
+        }
+    }),
+    d("Which price is stronger?", Clarity, ("The whole price, with no star.", "\"From\" and a footnote say: the real number comes later. That is when people leave."), |s, strong| {
+        if strong {
+            pitch(s, "49 EUR a month. Cancel any time.", "Everything is included, also support by phone.");
+        } else {
+            pitch(s, "From 49 EUR* a month.", "*Depending on scope, term and the options chosen.");
+        }
+    }),
+    d("Which delivery line is stronger?", Clarity, ("A day, not a sum to do.", "\"5 to 7 working days\" makes every reader count past the weekend. You know the date, so write it."), |s, strong| {
+        if strong {
+            pitch(s, "With you by Tuesday, 14 October.", "The driver calls an hour before.");
+        } else {
+            pitch(s, "Ships within 5 to 7 working days.", "Delivery times may vary.");
+        }
+    }),
+    d("Which benefit is stronger?", Clarity, ("A morning you can picture.", "Nobody wants a thermal envelope. They want to walk barefoot in January."), |s, strong| {
+        if strong {
+            pitch(s, "21 °C in every room, in January.", "Without a radiator under the window.");
+        } else {
+            pitch(s, "Advanced thermal envelope system.", "Next-generation performance for demanding climates.");
+        }
+    }),
+    d("Which empty page is stronger?", Clarity, ("It tells you how to fill it.", "An empty page is the first thing a new user sees. Give them the first step."), |s, strong| {
+        if strong {
+            line(s, 76.0, "No orders yet", 20.0, Medium, TEXT);
+            words(s, 112.0, 60.0, "Share your shop link to get the first one.", 15.0, Regular, SECONDARY);
+            button(s, 186.0, "Copy the link", true);
+        } else {
+            line(s, 118.0, "No data available", 20.0, Medium, TEXT);
+            line(s, 152.0, "0 results", 15.0, Regular, SECONDARY);
+        }
+    }),
+    d("Which form ends better?", Clarity, ("The button names what you get.", "\"Submit\" is what the form does. \"Get the price list\" is why you filled it in."), |s, strong| {
+        line(s, 60.0, "Email", 14.0, Regular, TEXT);
+        field(s, 86.0, "ana@example.com", EDGE);
+        button(s, 146.0, if strong { "Get the price list" } else { "Submit" }, true);
+    }),
+    d("Which subject line gets opened?", Clarity, ("You know it is yours, and until when.", "Capitals and exclamation marks are what junk mail looks like."), |s, strong| {
+        s.fill(X, 92.0, W, 106.0, 12.0, SURFACE_HOVER);
+        let (from, text) = ("Nord Homes", if strong { "Your offer for 48 m², valid to 30 June" } else { "IMPORTANT information about your request!!" });
+        s.text(from, X + 14.0, 104.0, W - 28.0, 20.0, Style::new(13.0, Regular, 0.0), SECONDARY, Align::Left);
+        s.paragraph(text, X + 14.0, 130.0, W - 28.0, 50.0, Style::new(16.0, Medium, 22.0), TEXT, Align::Left);
+    }),
+    d("Which proof is stronger?", Clarity, ("A number can be checked.", "\"Many happy customers\" fits every company that ever was."), |s, strong| {
+        if strong {
+            pitch(s, "214 homes since 2019. Visit any of them.", "We give you the address of the nearest one.");
+        } else {
+            pitch(s, "Trusted by many happy customers.", "Quality and passion in everything we do.");
+        }
+    }),
+    d("Which form gets the phone number?", Clarity, ("It says what the number is for.", "\"Required\" is an order. \"So the driver can call\" is a reason, and a limit."), |s, strong| {
+        line(s, 84.0, "Phone", 15.0, Medium, TEXT);
+        line(s, 108.0, if strong { "So the driver can call you" } else { "This field is required" }, 14.0, Regular, SECONDARY);
+        field(s, 138.0, "+43", EDGE);
+    }),
+    d("Which waiting screen is stronger?", Clarity, ("You know how long and what comes after.", "The same minute feels shorter when you can see its end."), |s, strong| {
+        if strong {
+            words(s, 84.0, 60.0, "Checking your plot, about a minute", 19.0, Medium, TEXT);
+            s.fill(X, 156.0, W, 6.0, 3.0, SURFACE_STRONG);
+            s.fill(X, 156.0, W * 0.6, 6.0, 3.0, ACTION);
+            line(s, 176.0, "Next: your first floor plan", 14.0, Regular, SECONDARY);
+        } else {
+            words(s, 84.0, 60.0, "Please wait, this may take some time", 19.0, Medium, TEXT);
+            s.fill(X, 156.0, W, 6.0, 3.0, SURFACE_STRONG);
+            line(s, 176.0, "Processing", 14.0, Regular, SECONDARY);
+        }
+    }),
+    // Proportion: sizes, gaps and lines that fit together.
+    d("Which facade is stronger?", Proportion, ("One head line, one width.", "Every opening starts at the same height and the door is a window made longer. The other has four sizes and four heights."), |s, strong| {
+        wall(s, 112.0, 218.0);
+        let openings = if strong {
+            [(44.0, 130.0, 30.0, 50.0), (84.0, 130.0, 30.0, 50.0), (124.0, 130.0, 30.0, 88.0), (164.0, 130.0, 30.0, 50.0)]
+        } else {
+            [(40.0, 122.0, 24.0, 30.0), (78.0, 138.0, 46.0, 34.0), (134.0, 132.0, 22.0, 86.0), (170.0, 118.0, 34.0, 58.0)]
+        };
+        openings.into_iter().for_each(|o| opening(s, o));
+    }),
+    d("Which house is stronger?", Proportion, ("The windows stand on each other.", "Two floors share their vertical lines, so the house reads as one. Shifted windows look like two houses stacked."), |s, strong| {
+        wall(s, 62.0, 232.0);
+        for floor in 0..2 {
+            for i in 0..3 {
+                let shift = if strong || floor == 1 { 0.0 } else { [-10.0, 14.0, 6.0][i] };
+                opening(s, (50.0 + i as f32 * 56.0 + shift, 84.0 + floor as f32 * 80.0, 34.0, if floor == 1 && i == 1 { 68.0 } else { 46.0 }));
+            }
+        }
+    }),
+    d("Which form is stronger?", Proportion, ("Each label is close to its own box.", "Six points to its own field, four times that to the one above. With equal gaps it could belong to either."), |s, strong| {
+        for (i, (name, text)) in [("Street", "Lindenweg 12"), ("City", "Graz"), ("Phone", "+43")].into_iter().enumerate() {
+            let y = 24.0 + i as f32 * 90.0;
+            line(s, y + if strong { 0.0 } else { -9.0 }, name, 14.0, Regular, TEXT);
+            field(s, y + 27.0, text, EDGE);
+        }
+    }),
+    d("Which card is stronger?", Proportion, ("The text has room on every side.", "Equal space around makes it one object. Pressed into a corner, it looks like a mistake."), |s, strong| {
+        s.fill(X, 72.0, W, 150.0, 12.0, SURFACE_HOVER);
+        let (dx, dy) = if strong { (22.0, 22.0) } else { (4.0, 3.0) };
+        s.text("Site visit", X + dx, 72.0 + dy, 150.0, 26.0, Style::new(17.0, Medium, 0.0), TEXT, Align::Left);
+        s.paragraph("We measure the access and the slope, and you get the result the same day.", X + dx, 104.0 + dy, W - 44.0, 80.0, Style::new(14.0, Regular, 20.0), SECONDARY, Align::Left);
+    }),
+    d("Which photo is placed better?", Proportion, ("It is cropped, not squeezed.", "A picture pulled to fit its frame makes everything in it wrong. Cut the edges and keep the shape."), |s, strong| {
+        let (fx, fy, fw, fh) = (X, 42.0, W, 150.0);
+        s.fill(fx, fy, fw, fh, 0.0, Color::rgb([0x2b, 0x33, 0x3d]));
+        s.fill(fx, fy + 112.0, fw, 38.0, 0.0, Color::rgb([0x2e, 0x38, 0x2c]));
+        // The same house and moon, as they are or squeezed to half their width.
+        let k = if strong { 1.0 } else { 0.45 };
+        let mid = fx + fw / 2.0;
+        s.fill(mid - 60.0 * k, fy + 62.0, 120.0 * k, 50.0, 0.0, WOOD);
+        s.fill(mid - 66.0 * k, fy + 55.0, 132.0 * k, 7.0, 0.0, ROOF);
+        for i in 0..3 {
+            s.fill(mid - 48.0 * k + i as f32 * 36.0 * k, fy + 74.0, 24.0 * k, 24.0, 0.0, GLOW);
+        }
+        s.fill(mid + 64.0 * k, fy + 18.0, 22.0 * k, 22.0, 11.0, SAND);
+        line(s, 206.0, "House by the lake", 17.0, Medium, TEXT);
+        line(s, 234.0, "48 m², built in 2025", 14.0, Regular, SECONDARY);
+    }),
+    d("Which price table is stronger?", Proportion, ("The digits stand in columns.", "Aligned on the right, the longest number is the largest. Centred, you have to read each one."), |s, strong| {
+        line(s, 34.0, "Extras, EUR", 15.0, Medium, TEXT);
+        for (i, (name, figure)) in [("Terrace", "4,200"), ("Stairs", "850"), ("Solar roof", "11,900"), ("Shade", "1,350")].into_iter().enumerate() {
+            let y = 78.0 + i as f32 * 42.0;
+            line(s, y, name, 15.0, Regular, SECONDARY);
+            let style = Style::new(15.0, Medium, 0.0).figures();
+            s.text(figure, X + 124.0, y, 90.0, 22.0, style, TEXT, if strong { Align::Right } else { Align::Center });
+        }
+    }),
+    d("Which button is stronger?", Proportion, ("The sign is as tall as the word.", "Next to small text, a large mark shouts over it and pushes it off the middle."), |s, strong| {
+        words(s, 60.0, 56.0, "Add a room to your plan", 19.0, Medium, TEXT);
+        let (size, thick, gap) = if strong { (12.0, 1.75, 10.0) } else { (34.0, 5.0, 8.0) };
+        let (y, h) = (146.0, 48.0);
+        s.fill(X, y, W, h, 24.0, ACTION);
+        let tw = Style::new(15.0, Medium, 0.0).width("Add room").ceil();
+        let x = X + ((W - tw - gap - size) / 2.0).round();
+        let mid = y + h / 2.0;
+        s.line(x, mid, x + size, mid, thick, INK);
+        s.line(x + size / 2.0, mid - size / 2.0, x + size / 2.0, mid + size / 2.0, thick, INK);
+        s.text("Add room", x + size + gap, y, tw + 2.0, h, Style::new(15.0, Medium, 0.0), INK, Align::Left);
+    }),
+    d("Which paragraph is easier to read?", Proportion, ("The lines have air between them.", "About one and a half times the letter size is right. Tighter than that, the eye slips to the wrong line."), |s, strong| {
+        let text = "We pour the slab in spring and let it dry for four weeks. The house arrives on one truck and is lifted into place before noon. By evening the lights are on.";
+        s.paragraph(text, X, 46.0, W, 210.0, Style::new(15.0, Regular, if strong { 23.0 } else { 16.0 }), SECONDARY, Align::Left);
+    }),
+    d("Which page is easier to scan?", Proportion, ("A heading stays with its own text.", "Little space under it, much above it. Set halfway, it belongs to neither."), |s, strong| {
+        for (i, (name, text)) in [("Delivery", "One truck, one day."), ("Foundation", "Screws or a slab."), ("Guarantee", "Five years, in writing.")].into_iter().enumerate() {
+            let y = 36.0 + i as f32 * 80.0;
+            line(s, y, name, 17.0, Medium, TEXT);
+            line(s, y + if strong { 26.0 } else { 40.0 }, text, 14.0, Regular, SECONDARY);
+        }
+    }),
+    d("Which gallery is stronger?", Proportion, ("One size, one gap.", "Four equal pictures form a block. Uneven ones make you look at the gaps."), |s, strong| {
+        let tiles = if strong {
+            [(X, 42.0, 103.0, 99.0), (X + 111.0, 42.0, 103.0, 99.0), (X, 149.0, 103.0, 99.0), (X + 111.0, 149.0, 103.0, 99.0)]
+        } else {
+            [(X, 42.0, 92.0, 108.0), (X + 108.0, 50.0, 106.0, 86.0), (X + 6.0, 156.0, 108.0, 84.0), (X + 118.0, 148.0, 90.0, 100.0)]
+        };
+        for ((x, y, w, h), color) in tiles.into_iter().zip([WOOD, SAND, Color::rgb([0x3b, 0x48, 0x54]), Color::rgb([0x4a, 0x55, 0x41])]) {
+            s.fill(x, y, w, h, 8.0, color);
+        }
+    }),
 ];

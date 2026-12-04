@@ -172,7 +172,7 @@ pub struct Journal {
     pub file: String,
     /// The daily Yes/No check-ins, in the order shown.
     pub habits: Vec<Habit>,
-    /// The daily brain games: eight short games to pick from in the evening note (`livae_core::games`).
+    /// The day's game in the evening note: Daily Sharp and all drills (`livae_core::games`).
     pub games: bool,
     /// While the note is snoozed, a small countdown capsule at the top of the screen; a click opens the note early.
     pub snooze_pill: bool,

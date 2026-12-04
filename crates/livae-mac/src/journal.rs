@@ -11,8 +11,9 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use block2::RcBlock;
-use livae_core::games::view::{self as gview, Action as GameAction, Key as GameKey, Outcome, Session};
-use livae_core::games::{self, GameId};
+use livae_core::games;
+use livae_core::games::sharp::Card;
+use livae_core::games::view::{self as gview, Action as GameAction, Key as GameKey, Outcome, Place, Session};
 use livae_core::journal::{self as core, Draft, Entry, Mode, NaiveDate, NaiveDateTime, Schedule, Tracker, DAY_COLORS, DAY_LABELS, MIN_CHARS};
 use livae_core::tokens::{self, color::dark};
 use objc2::rc::Retained;
@@ -134,7 +135,7 @@ struct Ui {
     glass: Glass,
     /// Everything of the note itself; hidden as a whole while a game shows, so nothing typed is lost.
     form: Retained<NSView>,
-    /// "Today's game" and its eight tiles, inside the note.
+    /// "Today's game" and its card, inside the note.
     picker: Retained<Canvas>,
     /// The game in place of the note.
     game_view: Retained<Canvas>,
@@ -144,11 +145,11 @@ struct Ui {
     game_timer: RefCell<Option<Retained<NSTimer>>>,
     /// The game's clock runs at the frame pace now.
     game_fast: Cell<bool>,
-    /// Today's finished games, for the picker's checks and scores.
-    results: RefCell<Vec<(GameId, String)>>,
-    /// The picker tile under the pointer, and the one the keyboard is on.
-    hover: Cell<Option<GameId>>,
-    picker_at: Cell<GameId>,
+    /// What the day's card shows.
+    today: RefCell<Card>,
+    /// What of the card and its "All drills" is under the pointer, and what the keyboard is on.
+    hover: Cell<Option<Place>>,
+    picker_at: Cell<Place>,
     date: Retained<NSTextField>,
     days: Vec<Retained<Pill>>,
     scroll: Retained<NSScrollView>,
@@ -764,7 +765,7 @@ impl Ui {
         self.saving.set(false);
         self.editing.set(None);
         self.notice.set(Notice::None);
-        // A prompt always opens on the note; a game half played today waits behind its tile.
+        // A prompt always opens on the note; a game half played today goes on when it is opened again.
         if self.in_game.get() {
             self.leave_game();
         }
@@ -772,7 +773,7 @@ impl Ui {
             *self.session.borrow_mut() = None;
         }
         self.hover.set(None);
-        *self.results.borrow_mut() = games::state::results(&games_store(), today);
+        *self.today.borrow_mut() = Card::load(&games_store(), today);
         let keys = keys(&habits());
         let saved = (mode == Mode::Edit).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
         let note = self.draft.borrow_mut().prepare(saved, today, &keys);
@@ -825,15 +826,15 @@ impl Ui {
         self.refresh_picker();
     }
 
-    /// The picker as it stands: today's results, the tile under the pointer, the keyboard's ring.
+    /// The card as it stands: today's rounds, what is under the pointer, the keyboard's ring.
     fn refresh_picker(&self) {
         let cursor = self.picker.focused().then(|| self.picker_at.get());
-        self.picker.show(gview::picker(INNER as f32, &self.results.borrow(), self.hover.get(), cursor));
+        self.picker.show(gview::picker(INNER as f32, &self.today.borrow(), self.hover.get(), cursor));
     }
 
-    /// The pointer on the picker: the tile under it lights up; a click opens its game.
+    /// The pointer on the card or its link: what is under it lights up; a click opens it.
     fn picker_pointer(&self, p: Pointer) {
-        let at = |x: f32, y: f32| match gview::picker(INNER as f32, &[], None, None).action_at(x, y) {
+        let at = |x: f32, y: f32| match gview::picker(INNER as f32, &Card::default(), None, None).action_at(x, y) {
             Some(GameAction::Open(g)) => Some(g),
             _ => None,
         };
@@ -859,16 +860,16 @@ impl Ui {
         }
     }
 
-    /// Show `id` in place of the note. The note's text, rating and answers stay as they are, behind the game; a
-    /// game of today that was left unfinished goes on where it stopped.
-    fn open_game(&self, id: GameId) {
+    /// Show `place` in place of the note. The note's text, rating and answers stay as they are, behind it; a game of
+    /// today that was left unfinished goes on where it stopped.
+    fn open_game(&self, place: Place) {
         if self.editing.get().is_some() {
             self.finish_edit(true, false);
         }
         let today = core::day(core::now());
-        let keep = self.session.borrow().as_ref().is_some_and(|g| g.id() == id && g.date() == today && !g.finished());
-        if !keep {
-            *self.session.borrow_mut() = Some(Session::new(id, today).with_store(games_store()));
+        match &mut *self.session.borrow_mut() {
+            Some(g) if g.date() == today => g.open(place),
+            session => *session = Some(Session::new(place, today, Some(games_store()))),
         }
         let dismiss = match self.mode.get() {
             Mode::Due => format!("Snooze {}m", config::get().journal.snooze_min.max(1)),
@@ -878,7 +879,7 @@ impl Ui {
             g.set_dismiss(&dismiss);
         }
         self.in_game.set(true);
-        self.picker_at.set(id);
+        self.picker_at.set(place);
         self.hover.set(None);
         self.form.setHidden(true);
         self.game_view.setHidden(false);
@@ -978,6 +979,11 @@ impl Ui {
         match outcome {
             Outcome::None => {}
             Outcome::Redraw => self.redraw_game(),
+            // Another page, perhaps of another height.
+            Outcome::Resize => {
+                self.fit_game();
+                self.redraw_game();
+            }
             Outcome::Back => self.close_game(),
             Outcome::Dismiss => escape(),
         }
@@ -999,10 +1005,10 @@ impl Ui {
         self.window.setFrame_display(rect(f.origin.x + (f.size.width - W) / 2.0, f.origin.y, W, f.size.height), false);
     }
 
-    /// Back to the note, exactly as it was left; the picker now shows what was finished.
+    /// Back to the note, exactly as it was left; the card now shows what was played.
     fn close_game(&self) {
         self.leave_game();
-        *self.results.borrow_mut() = games::state::results(&games_store(), core::day(core::now()));
+        *self.today.borrow_mut() = Card::load(&games_store(), core::day(core::now()));
         self.layout();
         let (visible, f) = (self.visible_frame(), self.window.frame());
         let x = visible.origin.x + ((visible.size.width - f.size.width) / 2.0).max(0.0);
@@ -1414,7 +1420,7 @@ impl Ui {
         }
         let focus = self.window.firstResponder();
         let focus: Option<&AnyObject> = focus.as_deref().map(|r| r as &AnyObject);
-        // On the picker: the arrows move between the tiles, Space or Return opens the game.
+        // On the card: the arrows move between it and "All drills", Space or Return opens.
         if focus.is_some_and(|f| same(f, &self.picker)) && !cmd && !other {
             match ev.keyCode() {
                 123 => return Some(Key::PickerStep(-1, 0)),
@@ -1653,9 +1659,9 @@ fn build(mtm: MainThreadMarker) -> Ui {
         game_clock: Cell::new(Instant::now()),
         game_timer: RefCell::new(None),
         game_fast: Cell::new(false),
-        results: RefCell::new(Vec::new()),
+        today: RefCell::new(Card::default()),
         hover: Cell::new(None),
-        picker_at: Cell::new(GameId::Digits),
+        picker_at: Cell::new(Place::Sharp),
         date,
         days,
         scroll,
@@ -1715,7 +1721,7 @@ fn key_down(ev: &NSEvent) -> bool {
         Key::Swallow => {}
         Key::PickerStep(dx, dy) => {
             with_ui(|u| {
-                u.picker_at.set(gview::picker_step(u.picker_at.get(), dx, dy));
+                u.picker_at.set(gview::picker_step(dx, dy));
                 u.refresh_picker();
             });
         }
@@ -1975,11 +1981,11 @@ pub fn show_test(fixture_file: Option<PathBuf>) {
     show();
 }
 
-/// `--game <id>` with `--journal`: the test note opens straight on that game.
-pub fn show_game_test(id: GameId) {
+/// `--game <id>` with `--journal`: the test note opens straight on that page.
+pub fn show_game_test(place: Place) {
     with_ui(|u| {
         if u.showing.get() {
-            u.open_game(id);
+            u.open_game(place);
         }
     });
 }

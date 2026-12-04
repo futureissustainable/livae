@@ -80,6 +80,13 @@ pub fn rotation(date: NaiveDate, salt: &str, len: usize, per_day: usize) -> Vec<
     (0..per_day).map(|k| order[(at * per_day + k) % len]).collect()
 }
 
+/// The `n`th item ever dealt from a pack of `len`: as `rotation`, the whole pack in a shuffled order, then again in
+/// another one.
+pub fn deal(n: i64, salt: &str, len: usize) -> usize {
+    let len = len.max(1) as i64;
+    Rng::new(seed(&format!("{salt}/cycle/{}", n.div_euclid(len)))).order(len as usize)[n.rem_euclid(len) as usize]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +132,8 @@ mod tests {
             assert!(today.iter().all(|i| seen.insert(*i)), "day {d} repeats");
         }
         assert_eq!(seen.len(), 60);
+        let dealt: std::collections::HashSet<usize> = (60..120).map(|n| deal(n, "flaw", 60)).collect();
+        assert_eq!((dealt.len(), deal(-1, "flaw", 60) < 60), (60, true));
         // Dates before the start work the same way.
         assert_eq!(rotation(day(2025, 6, 1), "verdict", 60, 5).len(), 5);
         assert_eq!(day_index(day(2025, 12, 31)), -1);

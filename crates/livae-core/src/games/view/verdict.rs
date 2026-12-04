@@ -1,143 +1,108 @@
-//! Verdict: two cards side by side with "or" between them. A press reveals both values, marks the pick right or
-//! wrong, and draws the gap: two bars for sizes, two points on a line for years.
+//! Verdict: the two sides next to each other with "or" between them, and the four reasons under them, which wake up
+//! once a side is picked.
 
+use super::run::{BODY_Y, Q_Y, ROW_Y};
 use super::*;
-use crate::games::verdict::{Kind, Verdict, ROUNDS};
+use crate::games::sharp::Drill;
+use crate::games::verdict::{Reason, Verdict, ART};
 
-pub(super) const H: f32 = 644.0;
-const CARDS_Y: f32 = TOP + 84.0;
-const CARD_W: f32 = (INNER - 12.0) / 2.0;
-const CARD_H: f32 = 196.0;
-const GAP_Y: f32 = CARDS_Y + CARD_H + 16.0;
-const WHY_Y: f32 = GAP_Y + 56.0 + 20.0;
+const REASON_W: f32 = 120.0;
+const REASON_H: f32 = 48.0;
 
 impl Session {
     pub(super) fn verdict(&self, s: &mut Scene, g: &Verdict) {
         let duel = g.duel();
-        let colors: Vec<Color> = g.results().iter().map(|right| if *right { GREEN } else { AMBER }).collect();
-        // A finished round's pip shows how it went; the one being played is white until answered.
-        self.pips(s, TOP, ROUNDS, g.round(), &colors);
-        let streak = g.streak().to_string();
-        let sw = BODY_STRONG.figures().width(&streak).ceil();
-        s.text(streak, W - PAD - sw - 1.0, TOP, sw + 1.0, 20.0, BODY_STRONG.figures(), TEXT, Align::Right);
-        s.icon(Icon::Flame, W - PAD - sw - 24.0, TOP + 2.0, 16.0, if g.streak() >= 2 { AMBER } else { TERTIARY });
+        let answer = g.answer();
+        let asks = if g.picked().is_some() && answer.is_none() { "What makes it stronger?" } else { duel.q };
+        s.text(asks, PAD, Q_Y, INNER, 28.0, TITLE, TEXT, Align::Left);
 
-        s.text(duel.q, PAD, TOP + 36.0, INNER, 28.0, TITLE, TEXT, Align::Center);
-
-        let revealed = g.picked().is_some();
-        let winner = g.winner();
-        for (i, side) in g.sides().into_iter().enumerate() {
-            let x = PAD + i as f32 * (CARD_W + 12.0);
-            let action = Action::Side(i);
-            let picked = g.picked() == Some(i);
-            let won = revealed && i == winner;
-            if picked {
-                s.glow(x, CARDS_Y, CARD_W, CARD_H, R_PANEL, if won { GREEN } else { AMBER }, 1.2);
+        let (w, h) = ART;
+        for side in 0..2 {
+            let x = PAD + side as f32 * (INNER - w);
+            let action = Action::Side(side);
+            let (picked, won) = (g.picked() == Some(side), g.winner() == side);
+            s.fill(x, BODY_Y, w, h, R_PANEL, if answer.is_none() && self.hot(action) { SURFACE_HOVER } else { SURFACE });
+            let mut art = Scene::new(w, h);
+            (duel.art)(&mut art, won);
+            s.items.extend(art.items.into_iter().map(|i| i.moved(x, BODY_Y)));
+            if answer.is_some() && !won {
+                s.fill(x, BODY_Y, w, h, R_PANEL, Color::black(0.5));
             }
-            s.fill(x, CARDS_Y, CARD_W, CARD_H, R_PANEL, if !revealed && self.hot(action) { SURFACE_HOVER } else { SURFACE });
-            if picked {
-                s.stroke(x, CARDS_Y, CARD_W, CARD_H, R_PANEL, 1.5, if won { GREEN } else { AMBER });
-            } else {
-                s.stroke(x, CARDS_Y, CARD_W, CARD_H, R_PANEL, 1.0, Color::white(0.06));
-            }
-            // The side's topic, in a small round chip.
-            s.fill(x + 16.0, CARDS_Y + 16.0, 36.0, 36.0, 18.0, SURFACE);
-            s.stroke(x + 16.0, CARDS_Y + 16.0, 36.0, 36.0, 18.0, 1.0, Color::white(0.06));
-            s.icon(side.topic.icon(), x + 25.0, CARDS_Y + 25.0, 18.0, SECONDARY);
-            if picked {
-                let mark = if won { GREEN } else { AMBER };
-                s.fill(x + CARD_W - 40.0, CARDS_Y + 16.0, 24.0, 24.0, 12.0, mark);
-                s.icon(if won { Icon::Check } else { Icon::X }, x + CARD_W - 35.0, CARDS_Y + 21.0, 14.0, INK);
-            }
-            let dim = revealed && !picked;
-            s.text(side.title, x + 16.0, CARDS_Y + 66.0, CARD_W - 32.0, 22.0, Style::new(17.0, Weight::Medium, 22.0), if dim { TEXT.alpha(0.78) } else { TEXT }, Align::Left);
-            s.text(side.sub, x + 16.0, CARDS_Y + 90.0, CARD_W - 32.0, 20.0, LABEL, TERTIARY, Align::Left);
-
-            // The value: three dashes until the reveal.
-            let (vx, vy, vw) = (x + 16.0, CARDS_Y + CARD_H - 60.0, CARD_W - 32.0);
-            let value = Style::new(22.0, Weight::Medium, 28.0).figures();
-            if !revealed {
-                s.fill(vx, vy, vw, 44.0, 8.0, Color::black(0.30));
-                s.stroke(vx, vy, vw, 44.0, 8.0, 1.0, Color::white(0.05));
-                for k in 0..3 {
-                    s.fill(vx + 12.0 + k as f32 * 18.0, vy + 20.5, 12.0, 3.0, 1.5, Color::white(0.14));
+            match (answer, picked) {
+                (Some(_), _) if won => {
+                    s.glow(x, BODY_Y, w, h, R_PANEL, GREEN, 1.2);
+                    s.stroke(x, BODY_Y, w, h, R_PANEL, 1.5, GREEN);
                 }
-            } else if won {
-                s.fill(vx, vy, vw, 44.0, 8.0, Color::rgb([0x1c, 0x3a, 0x26]));
-                s.stroke(vx, vy, vw, 44.0, 8.0, 1.0, GREEN.alpha(0.30));
-                s.text(side.shown, vx + 12.0, vy, vw - 24.0, 44.0, value, Color::rgb([0xd6, 0xf7, 0xe0]), Align::Left);
-            } else {
-                s.fill(vx, vy, vw, 44.0, 8.0, Color::black(0.30));
-                s.stroke(vx, vy, vw, 44.0, 8.0, 1.0, Color::white(0.05));
-                s.text(side.shown, vx + 12.0, vy, vw - 24.0, 44.0, value, TERTIARY, Align::Left);
+                (Some(_), true) => s.stroke(x, BODY_Y, w, h, R_PANEL, 1.5, AMBER),
+                (None, true) => s.stroke(x, BODY_Y, w, h, R_PANEL, 1.5, Color::white(1.0)),
+                _ => s.stroke(x, BODY_Y, w, h, R_PANEL, 1.0, Color::white(0.08)),
             }
-            if self.keys && self.cursor == i && !revealed {
-                s.ring(x, CARDS_Y, CARD_W, CARD_H, R_PANEL);
+            if answer.is_some() && picked {
+                let mark = if won { GREEN } else { AMBER };
+                s.fill(x + w - 36.0, BODY_Y + 12.0, 24.0, 24.0, 12.0, mark);
+                s.icon(if won { Icon::Check } else { Icon::X }, x + w - 31.0, BODY_Y + 17.0, 14.0, INK);
             }
-            if !revealed {
-                s.hit(x, CARDS_Y, CARD_W, CARD_H, action);
+            if answer.is_none() {
+                s.hit(x, BODY_Y, w, h, action);
             }
         }
-        // "or", on the seam between the cards.
-        let (ox, oy) = (W / 2.0 - 16.0, CARDS_Y + CARD_H / 2.0 - 16.0);
+        let (ox, oy) = (W / 2.0 - 16.0, BODY_Y + h / 2.0 - 16.0);
         s.fill(ox, oy, 32.0, 32.0, 16.0, Color::rgb([0x0b, 0x0b, 0x0c]));
         s.stroke(ox, oy, 32.0, 32.0, 16.0, 1.0, LINE_STRONG);
-        s.text("or", ox, oy, 32.0, 32.0, CAPTION, TERTIARY, Align::Center);
+        s.text("or", ox, oy, 32.0, 32.0, SMALL, SECONDARY, Align::Center);
 
-        if revealed {
-            s.text(duel.gap(), PAD, GAP_Y, INNER * 0.65, 20.0, Style { weight: Weight::Medium, ..LABEL }.figures(), TEXT, Align::Left);
-            s.text(duel.axis, PAD + INNER * 0.5, GAP_Y, INNER * 0.5, 20.0, LABEL, TERTIARY, Align::Right);
-            let (left, right) = g.picture();
-            match duel.kind {
-                Kind::Larger => {
-                    for (i, share) in [left, right].into_iter().enumerate() {
-                        let y = GAP_Y + 28.0 + i as f32 * 14.0;
-                        s.fill(PAD, y, INNER, 6.0, 3.0, Color::white(0.06));
-                        s.fill(PAD, y, (INNER * share).max(6.0), 6.0, 3.0, if i == winner { GREEN } else { TEXT.alpha(0.55) });
-                    }
+        let ready = g.picked().is_some() && answer.is_none();
+        for (i, reason) in Reason::ALL.into_iter().enumerate() {
+            let x = PAD + i as f32 * (REASON_W + 8.0);
+            let y = ROW_Y + 4.0;
+            let action = Action::Reason(reason);
+            let (right, said) = (answer.is_some() && duel.reason == reason, answer.is_some() && g.reason() == Some(reason));
+            let (fill, edge, ink) = if right {
+                (GREEN_FILL, GREEN.alpha(0.4), GREEN)
+            } else if said {
+                (AMBER_FILL, AMBER.alpha(0.4), AMBER)
+            } else if ready {
+                (if self.hot(action) { SURFACE_STRONG } else { SURFACE_HOVER }, Color::white(0.08), TEXT)
+            } else {
+                (SURFACE, Color::white(0.04), TEXT.alpha(0.4))
+            };
+            s.fill(x, y, REASON_W, REASON_H, REASON_H / 2.0, fill);
+            s.stroke(x, y, REASON_W, REASON_H, REASON_H / 2.0, 1.0, edge);
+            s.text(reason.title(), x, y, REASON_W, REASON_H, BUTTON, ink, Align::Center);
+            if ready {
+                if self.keys && self.cursor == i {
+                    s.ring(x, y, REASON_W, REASON_H, REASON_H / 2.0);
                 }
-                Kind::Earlier => {
-                    // A line of time: the earlier point in green, the stretch between them, each value under its point.
-                    let y = GAP_Y + 34.0;
-                    s.line(PAD, y, W - PAD, y, 2.0, Color::white(0.14));
-                    let xs = [PAD + left * INNER, PAD + right * INNER];
-                    s.line(xs[winner], y, xs[1 - winner], y, 2.0, GREEN.alpha(0.8));
-                    for (i, x) in xs.into_iter().enumerate() {
-                        s.fill(x - 8.0, y - 8.0, 16.0, 16.0, 8.0, Color::black(0.55));
-                        s.fill(x - 5.0, y - 5.0, 10.0, 10.0, 5.0, if i == winner { GREEN } else { TEXT });
-                        s.text(g.sides()[i].shown, x - 70.0, y + 8.0, 140.0, 14.0, CAPTION.figures(), TERTIARY, Align::Center);
-                    }
-                }
+                s.hit(x, y, REASON_W, REASON_H, action);
             }
         }
-        self.why(s, WHY_Y, Icon::Lightbulb, None, if revealed { duel.why } else { "" }, true);
-    }
-
-    pub(super) fn verdict_act(&mut self, action: Action) -> bool {
-        let Game::Verdict(g) = &mut self.game else { return false };
-        match action {
-            Action::Side(i) => {
-                let ok = g.pick(i).is_some();
-                if ok {
-                    self.cursor = i;
-                }
-                ok
-            }
-            _ => false,
+        if answer.is_some() {
+            self.reveal(s, duel.why.0, duel.why.1);
         }
     }
 
-    pub(super) fn verdict_key(&mut self, key: Key) -> Outcome {
-        let Game::Verdict(g) = &self.game else { return Outcome::None };
-        let answered = g.picked().is_some();
-        let action = match key {
-            Key::Enter | Key::Space if answered => return self.enter_proceeds(),
-            // The arrows answer at once: left card, right card.
-            Key::Left | Key::Char('1') => Action::Side(0),
-            Key::Right | Key::Char('2') => Action::Side(1),
-            Key::Enter | Key::Space => Action::Side(self.cursor.min(1)),
-            _ => return Outcome::None,
-        };
-        self.play(action)
+    /// First a side (left and right, or 1 and 2), then a reason (the arrows and Enter, or 1 to 4). Up and down change the side.
+    pub(super) fn verdict_key(&mut self, key: Key) -> Option<Action> {
+        let Game::Run(run) = &self.game else { return None };
+        let Drill::Verdict(g) = &run.drill else { return None };
+        if g.picked().is_none() {
+            self.cursor = 0;
+            return match key {
+                Key::Left | Key::Char('1') => Some(Action::Side(0)),
+                Key::Right | Key::Char('2') => Some(Action::Side(1)),
+                _ => None,
+            };
+        }
+        let other = 1 - g.picked().unwrap_or(0);
+        let last = Reason::ALL.len() - 1;
+        match key {
+            Key::Char(c @ '1'..='4') => return Some(Action::Reason(Reason::ALL[c as usize - '1' as usize])),
+            Key::Enter | Key::Space => return Some(Action::Reason(Reason::ALL[self.cursor.min(last)])),
+            Key::Up | Key::Down | Key::Backspace => return Some(Action::Side(other)),
+            Key::Left => self.cursor = self.cursor.saturating_sub(1),
+            Key::Right => self.cursor = (self.cursor + 1).min(last),
+            _ => {}
+        }
+        None
     }
 }

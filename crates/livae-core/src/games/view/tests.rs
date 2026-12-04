@@ -1,15 +1,26 @@
 use super::*;
-use crate::games::{digits, lexis, pulse, timeline, verdict};
+use crate::games::dial::Dial;
+use crate::games::digits::Digits;
+use crate::games::flaw::Flaw;
+use crate::games::sharp::{self, Card, Drill, ROUNDS};
+use crate::games::state::Round;
+use crate::games::verdict::{Reason, Verdict};
+use crate::games::{lexis, pulse, timeline, Rng};
 use chrono::TimeDelta;
 
 fn day(n: i64) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, 1).unwrap() + TimeDelta::days(n)
 }
 
+/// `id` on `date`, kept nowhere.
+fn game(id: GameId, date: NaiveDate) -> Session {
+    Session::new(Place::Game(id), date, None)
+}
+
 /// Press `action` the way a pointer does: down and up on the middle of its place.
 fn press(s: &mut Session, action: Action) -> Outcome {
     let scene = s.scene();
-    let hit = scene.hit_of(action).unwrap_or_else(|| panic!("{action:?} cannot be pressed in {:?}: {:?}", s.id(), scene.hits.iter().map(|h| h.action).collect::<Vec<_>>()));
+    let hit = scene.hit_of(action).unwrap_or_else(|| panic!("{action:?} cannot be pressed in {:?}: {:?}", s.place(), scene.hits.iter().map(|h| h.action).collect::<Vec<_>>()));
     let (x, y) = (hit.x + hit.w / 2.0, hit.y + hit.h / 2.0);
     assert_eq!(scene.action_at(x, y), Some(action), "{action:?} is covered by something else");
     s.pointer_down(x, y);
@@ -33,18 +44,7 @@ fn fits(item: &Item) -> Result<(), String> {
     if !*wrap {
         return if width <= *w + 1.0 { Ok(()) } else { Err(format!("{text:?} is {width:.0} wide in a box of {w:.0}")) };
     }
-    // Wrapped: lines break at spaces, so count them the way a layout would.
-    let space = metrics::width(" ", *size, *weight, false, false);
-    let (mut lines, mut used) = (1, 0.0);
-    for word in text.split(' ') {
-        let ww = metrics::width(word, *size, *weight, false, false);
-        if used > 0.0 && used + space + ww > *w {
-            lines += 1;
-            used = ww;
-        } else {
-            used += if used > 0.0 { space + ww } else { ww };
-        }
-    }
+    let lines = metrics::lines(text, *w, *size, *weight) as i32;
     let room = (*h / *line).floor() as i32;
     if lines <= room { Ok(()) } else { Err(format!("{text:?} needs {lines} lines of {line} in a box {h:.0} high")) }
 }
@@ -55,6 +55,7 @@ fn check(scene: &Scene, what: &str) {
         if let Err(e) = fits(item) {
             panic!("{what}: {e}");
         }
+        assert!(!matches!(item, Item::Text { text, .. } if text.contains('\u{2014}')), "{what}: {item:?} has an em dash");
         // Nothing is placed outside the panel (a glow and the thread's bow may reach a little past a box).
         let (x, y, w, h) = match *item {
             Item::Fill { x, y, w, h, .. } | Item::Stroke { x, y, w, h, .. } | Item::Text { x, y, w, h, .. } | Item::Lane { x, y, w, h } => (x, y, w, h),
@@ -72,34 +73,114 @@ fn check(scene: &Scene, what: &str) {
 }
 
 #[test]
-fn every_game_opens_with_its_header_and_footer() {
-    for id in GameId::ALL {
-        let s = Session::new(id, day(0));
+fn every_page_opens_with_its_header_and_footer() {
+    let places = GameId::DRILLS.into_iter().chain(GameId::ARCHIVE).map(Place::Game).chain([Place::Sharp, Place::Drills]);
+    let mut tallest: f32 = 0.0;
+    for place in places {
+        assert_eq!(Place::from_id(place.id()), Some(place));
+        let s = Session::new(place, day(0), None);
         let scene = s.scene();
-        check(&scene, id.id());
+        check(&scene, place.id());
         assert_eq!((scene.w, scene.h), s.size());
-        assert!(scene.h >= 480.0 && scene.h <= 700.0, "{id:?}: {} high", scene.h);
-        let texts = scene.texts();
-        assert_eq!((texts[0], texts[1]), (id.title(), "0:00"), "{id:?}");
-        assert_eq!(footer(&s), ("Snooze 15m".to_string(), "Skip to note".to_string()), "{id:?}");
+        assert!(scene.h >= 480.0 && scene.h <= 700.0, "{place:?}: {} high", scene.h);
+        tallest = tallest.max(scene.h);
+        assert_eq!(footer(&s), ("Snooze 15m".to_string(), if place == Place::Drills { "Back to note" } else { "Skip to note" }.to_string()), "{place:?}");
         for action in [Action::Back, Action::Dismiss, Action::Proceed] {
-            assert!(scene.hit_of(action).is_some(), "{id:?} lacks {action:?}");
+            assert!(scene.hit_of(action).is_some(), "{place:?} lacks {action:?}");
         }
-        assert!(!s.finished() && s.result().is_none());
-        assert_eq!((s.id(), s.date()), (id, day(0)));
+        assert!(!s.finished());
     }
-    // What a host must have room and glass for before it knows the game: the one width, the tallest height.
-    let tallest = GameId::ALL.iter().map(|id| Session::new(*id, day(0)).size().1).fold(0.0, f32::max);
+    assert_eq!(Place::from_id("chess"), None);
+    // What a host must have room and glass for before it knows the page: the one width, the tallest height.
     assert_eq!(LARGEST, (W, tallest));
 }
 
 #[test]
+fn every_question_of_every_drill_fits_its_panel() {
+    // Open, at its widest, and answered right and wrong, where the long texts show.
+    let show = |drill: Drill, what: &str| {
+        let mut s = game(GameId::Flaw, day(0));
+        let Game::Run(run) = &mut s.game else { unreachable!() };
+        run.drill = drill;
+        check(&s.scene(), what);
+        s
+    };
+    for at in 0..Flaw::count() {
+        let what = Flaw::new(at).item().why.0;
+        let mut s = show(Drill::Flaw(Flaw::new(at)), what);
+        let item = Flaw::new(at).item();
+        // A clause that nearly fills its line could break one way here and another in the app: none does.
+        if let crate::games::flaw::Sheet::Text { lines, .. } = item.sheet {
+            for (_, text) in lines {
+                let n = |room: f32| metrics::lines(text, flaw::TEXT_W * room, LABEL.size, LABEL.weight);
+                assert_eq!(n(0.985), n(1.035), "{text:?} nearly fills a line");
+            }
+        }
+        // Every part can be pressed, lies in the sheet, and is not covered.
+        for i in 0..item.parts() {
+            let hit = s.scene().hit_of(Action::Part(i)).unwrap();
+            assert!(hit.y >= run::BODY_Y && hit.y + hit.h <= run::BODY_Y + run::BODY_H, "{what}: part {i} at {hit:?}");
+            press(&mut s, Action::Part(i));
+            check(&s.scene(), what);
+        }
+        let mut wrong = s.clone();
+        press(&mut wrong, Action::Part((item.flaw + 1) % item.parts()));
+        press(&mut wrong, Action::Sure(2));
+        check(&wrong.scene(), what);
+        press(&mut s, Action::Part(item.flaw));
+        press(&mut s, Action::Sure(1));
+        check(&s.scene(), what);
+        assert!(has(&s, item.why.0) && has(&s, item.why.1) && has(&s, "+60 points") && has(&wrong, "\u{2212}130 points"));
+    }
+    for at in 0..Dial::count() {
+        let what = Dial::new(at).prompt().q;
+        for f in [(0.0, 0.1), (0.4, 0.6), (0.9, 1.0)] {
+            let mut g = Dial::new(at);
+            for f in [f.0, f.1] {
+                g.grab(if f == 0.0 || f == 0.4 || f == 0.9 { -1.0 } else { 2.0 });
+                g.drag(f);
+            }
+            let mut s = show(Drill::Dial(g.clone()), what);
+            press(&mut s, Action::Sure(0));
+            check(&s.scene(), what);
+            assert!(has(&s, g.prompt().why) && has(&s, g.prompt().how));
+        }
+    }
+    for at in 0..Verdict::count() {
+        let what = Verdict::new(at, Rng::new(0)).duel().why.0;
+        for seed in 0..4 {
+            let mut s = show(Drill::Verdict(Verdict::new(at, Rng::new(seed))), what);
+            press(&mut s, Action::Side(seed as usize % 2));
+            check(&s.scene(), what);
+            press(&mut s, Action::Reason(Reason::ALL[seed as usize]));
+            check(&s.scene(), what);
+            assert!(has(&s, what));
+        }
+    }
+    for at in 0..Digits::count() {
+        for seed in 0..40 {
+            let mut s = show(Drill::Digits(Digits::new(at, Rng::new(seed))), "digits");
+            let Game::Run(run) = &s.game else { unreachable!() };
+            let Drill::Digits(g) = &run.drill else { unreachable!() };
+            let steps = g.sum().steps.clone();
+            "999999".chars().for_each(|c| {
+                press(&mut s, Action::Pad(c));
+            });
+            check(&s.scene(), "digits, typed");
+            press(&mut s, Action::Submit);
+            check(&s.scene(), "digits, answered");
+            assert!(steps.iter().all(|step| has(&s, step)));
+        }
+    }
+}
+
+#[test]
 fn a_year_of_every_game_fits_its_panel() {
-    // Every board, milestone, estimate, duel and question, laid out and measured with the font's own widths: at
-    // the start, and at the end of each game where the long texts (reasons, banners, results) show.
+    // Every board, milestone and question of the archive, laid out and measured with the font's own widths: at the
+    // start, and at the end of each game where the long texts (reasons, banners, results) show.
     for n in 0..370 {
-        for id in GameId::ALL {
-            let mut s = Session::new(id, day(n));
+        for id in GameId::ARCHIVE {
+            let mut s = game(id, day(n));
             check(&s.scene(), &format!("{id:?} on day {n}"));
             finish(&mut s);
             assert!(s.finished(), "{id:?} on day {n} did not finish");
@@ -111,20 +192,12 @@ fn a_year_of_every_game_fits_its_panel() {
 /// Play a session to its end through presses (and, for Pulse, the clock).
 fn finish(s: &mut Session) {
     let date = s.date();
-    match s.id() {
-        GameId::Digits => {
-            for step in digits::puzzle(date).solution {
-                let Game::Digits(g) = &s.game else { unreachable!() };
-                if let Some(picked) = g.first() {
-                    press(s, Action::Tile(picked));
-                }
-                let Game::Digits(g) = &s.game else { unreachable!() };
-                let a = g.tiles().iter().position(|t| *t == Some(step.a)).unwrap();
-                press(s, Action::Tile(a));
-                press(s, Action::Op(step.op));
-                let Game::Digits(g) = &s.game else { unreachable!() };
-                let b = g.tiles().iter().enumerate().position(|(i, t)| i != a && *t == Some(step.b)).unwrap();
-                press(s, Action::Tile(b));
+    let Place::Game(id) = s.place() else { panic!("no game") };
+    match id {
+        GameId::Flaw | GameId::Dial | GameId::Verdict | GameId::Digits => {
+            for _ in 0..ROUNDS {
+                answer(s, true);
+                press(s, Action::Proceed);
             }
         }
         GameId::Groups => {
@@ -158,25 +231,6 @@ fn finish(s: &mut Session) {
         GameId::Chrono => {
             press(s, Action::Lock);
         }
-        GameId::Dial => {
-            for _ in 0..3 {
-                press(s, Action::Lock);
-                check(&s.scene(), "dial, locked");
-                if !s.finished() {
-                    press(s, Action::Lock);
-                }
-            }
-        }
-        GameId::Verdict => {
-            for round in 0..verdict::ROUNDS {
-                press(s, Action::Side(round % 2));
-                check(&s.scene(), "verdict, revealed");
-                if !s.finished() {
-                    assert_eq!(footer(s).1, "Next duel");
-                    assert_eq!(press(s, Action::Proceed), Outcome::Redraw);
-                }
-            }
-        }
         GameId::Trivia => {
             for round in 0..3 {
                 press(s, Action::Answer(round));
@@ -190,76 +244,208 @@ fn finish(s: &mut Session) {
     }
 }
 
-#[test]
-fn finishing_records_the_result_once_and_the_footer_continues() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join(state::FILE);
-    for id in GameId::ALL {
-        let mut s = Session::new(id, day(3)).with_store(store.clone());
-        assert_eq!(press(&mut s, Action::Proceed), Outcome::Back, "{id:?}: Skip to note leaves at once");
-        assert!(state::results(&store, day(3)).iter().all(|(g, _)| *g != id), "{id:?}: skipping records nothing");
-        finish(&mut s);
-        let result = s.result().unwrap_or_else(|| panic!("{id:?} has no result"));
-        assert_eq!(state::GamesState::load(&store).result(day(3), id), Some(result.as_str()), "{id:?}");
-        assert_eq!(footer(&s).1, "Continue", "{id:?}");
-        // The clock stops with the game.
-        let clock = s.clock();
-        s.tick(5000);
-        assert_eq!(s.clock(), clock, "{id:?}");
-        assert_eq!(press(&mut s, Action::Proceed), Outcome::Back, "{id:?}");
+/// Answer the drill's round on screen: right, or as wrong as can be.
+fn answer(s: &mut Session, right: bool) {
+    let Game::Run(run) = &mut s.game else { panic!("no drill on screen") };
+    match &mut run.drill {
+        Drill::Flaw(g) => {
+            let part = if right { g.item().flaw } else { (g.item().flaw + 1) % g.item().parts() };
+            press(s, Action::Part(part));
+            press(s, Action::Sure(if right { 1 } else { 2 }));
+        }
+        Drill::Dial(g) => {
+            let f = g.prompt().fraction(g.prompt().answer);
+            // Open the range first, so neither handle stops at the other.
+            for (end, to) in [(2.0, 1.0), (-1.0, if right { f - 0.03 } else { 0.0 }), (2.0, if right { f + 0.03 } else { f - 0.012 })] {
+                g.grab(end);
+                g.drag(to);
+            }
+            press(s, Action::Sure(1));
+        }
+        Drill::Verdict(g) => {
+            let (side, reason) = (if right { g.winner() } else { 1 - g.winner() }, g.duel().reason);
+            press(s, Action::Side(side));
+            press(s, Action::Reason(reason));
+        }
+        Drill::Digits(g) => {
+            let typed = if right { format!("{:.0}", g.sum().answer * 1000.0) } else { "1".into() };
+            // Through the keyboard: figures, then the point three from the end.
+            let (whole, rest) = typed.split_at(typed.len().saturating_sub(3));
+            let text = if right && g.sum().answer < 1000.0 { format!("{whole}.{rest}") } else if right { whole.into() } else { typed.clone() };
+            for c in text.chars().take(7) {
+                s.key(Key::Char(c), false);
+            }
+            s.key(Key::Enter, false);
+        }
     }
-    let all = state::results(&store, day(3));
-    assert_eq!(all.iter().map(|(g, _)| *g).collect::<Vec<_>>(), GameId::ALL);
-    // The picker shows each result with its check, in place of the cue.
-    let scene = picker(640.0, &all, None, None);
-    check(&scene, "picker, all done");
-    let texts = scene.texts();
-    for (game, result) in &all {
-        assert!(texts.contains(&result.as_str()), "{game:?}: {result}");
-        assert!(!texts.contains(&game.cue()));
-    }
-    assert_eq!(scene.items.iter().filter(|i| matches!(i, Item::Icon { icon: Icon::Check, .. })).count(), 8);
-    // A session without a store plays the same and writes nothing.
-    let mut loose = Session::new(GameId::Trivia, day(4));
-    finish(&mut loose);
-    assert!(loose.finished() && state::results(&store, day(4)).is_empty());
+    assert!(matches!(&s.game, Game::Run(run) if run.answered()));
 }
 
 #[test]
-fn the_picker_is_two_by_four_with_a_cue_or_a_score() {
-    let scene = picker(640.0, &[(GameId::Lexis, "3/6".to_string())], Some(GameId::Groups), Some(GameId::Dial));
-    check(&scene, "picker");
-    assert_eq!((scene.w, scene.h), (640.0, 222.0));
-    assert_eq!(scene.texts()[0], "Today's game");
-    let tiles: Vec<Hit> = GameId::ALL.iter().map(|g| scene.hit_of(Action::Open(*g)).unwrap()).collect();
-    // Two columns, four rows, read across; every tile a 44 pt target.
-    assert!(tiles.iter().all(|t| t.h == 44.0 && t.w == 316.0));
-    assert_eq!(tiles.iter().map(|t| (t.x, t.y)).collect::<Vec<_>>(), [(0.0, 28.0), (324.0, 28.0), (0.0, 78.0), (324.0, 78.0), (0.0, 128.0), (324.0, 128.0), (0.0, 178.0), (324.0, 178.0)]);
-    for g in GameId::ALL {
-        assert!(scene.texts().contains(&g.title()));
-        assert_eq!(scene.texts().contains(&g.cue()), g != GameId::Lexis, "{g:?}");
-        assert!(scene.items.iter().any(|i| matches!(i, Item::Icon { icon, .. } if *icon == g.icon())), "{g:?} has no icon");
+fn a_daily_sharp_is_played_kept_and_summed_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join(state::FILE);
+    let date = day(3);
+    let mut s = Session::new(Place::Sharp, date, Some(store.clone()));
+    let drills = sharp::today(date);
+    assert!(has(&s, drills[0].title()) && has(&s, " points"));
+    let size = s.size();
+    answer(&mut s, true);
+    assert_eq!(footer(&s).1, "Next");
+    assert_eq!(GamesState::load(&store).rounds.len(), 1, "written the moment it is answered");
+    assert_eq!(press(&mut s, Action::Proceed), Outcome::Redraw);
+    assert!(has(&s, drills[1].title()) && s.size() == size, "the panel stays as it is from round to round");
+    // Closed and started again: round two, with the points of round one.
+    let mut s = Session::new(Place::Sharp, date, Some(store.clone()));
+    let first = GamesState::load(&store).rounds[0].points;
+    assert!(first > 0 && has(&s, drills[1].title()) && has(&s, &run::signed(first)));
+    answer(&mut s, false);
+    press(&mut s, Action::Proceed);
+    answer(&mut s, true);
+    assert_eq!((footer(&s).1.as_str(), s.finished()), ("See today", true));
+    assert_eq!(press(&mut s, Action::Proceed), Outcome::Resize);
+    // The summary: the score, each round with how it went, and both cards.
+    let log = GamesState::load(&store);
+    let total = log.score(date).unwrap();
+    check(&s.scene(), "summary");
+    assert!(has(&s, "Daily Sharp") && has(&s, &run::signed(total)) && has(&s, "Last 7 days") && has(&s, "Shows after 10 bets"));
+    for r in &log.rounds {
+        assert!(has(&s, &r.note()) && has(&s, &run::signed(r.points)), "{r:?}");
     }
-    assert!(scene.texts().contains(&"3/6"));
-    assert_eq!(scene.action_at(330.0, 100.0), Some(Action::Open(GameId::Pulse)));
-    assert_eq!(scene.action_at(320.0, 100.0), None, "the gap between the columns");
-    assert_eq!(scene.action_at(10.0, 10.0), None, "the label is no button");
-    // The keyboard's ring is on one tile only; the hovered tile is brighter.
-    assert_eq!(scene.items.iter().filter(|i| matches!(i, Item::Stroke { color, .. } if *color == Color::rgb(dark::FOCUS))).count(), 1);
-    assert_eq!(scene.items.iter().filter(|i| matches!(i, Item::Fill { color, .. } if *color == SURFACE_HOVER)).count(), 1);
-    // Arrow keys stay inside the grid.
-    assert_eq!(picker_step(GameId::Digits, 1, 0), GameId::Groups);
-    assert_eq!(picker_step(GameId::Digits, 0, 1), GameId::Lexis);
-    assert_eq!(picker_step(GameId::Digits, -1, -1), GameId::Digits);
-    assert_eq!(picker_step(GameId::Trivia, 1, 1), GameId::Trivia);
-    assert_eq!(picker_step(GameId::Trivia, -1, -3), GameId::Digits);
-    // The longest results still fit beside their titles.
-    check(&picker(640.0, &[(GameId::Digits, "Exact \u{00B7} 4 steps".to_string()), (GameId::Pulse, "3-back \u{00B7} 7/7, 2 false".to_string())], None, None), "picker, long results");
+    assert_eq!(footer(&s), ("All drills".to_string(), "Back to note".to_string()));
+    assert_eq!(s.clone().key(Key::Enter, false), Outcome::Back);
+    // Opened again today it is the summary; a new day deals new rounds.
+    let mut again = Session::new(Place::Sharp, date, Some(store.clone()));
+    assert!(has(&again, "Last 7 days"));
+    assert_eq!(press(&mut again, Action::Open(Place::Drills)), Outcome::Resize);
+    assert_eq!(again.place(), Place::Drills);
+    assert!(Session::new(Place::Sharp, day(4), Some(store)).scene().hit_of(Action::Dismiss).is_some());
+}
+
+/// Eight weeks of play: sure of too much at first, then better.
+fn practised(date: NaiveDate) -> GamesState {
+    let mut log = GamesState::default();
+    let mut dice = Rng::new(5);
+    for back in (0..56).rev() {
+        let then = date - TimeDelta::days(back);
+        if back > 0 && dice.chance(5) {
+            continue;
+        }
+        for id in sharp::today(then) {
+            let level = dice.below(3);
+            let chance = match level {
+                0 => 52,
+                1 => 64 + (56 - back as usize) / 4,
+                _ => 74 + (56 - back as usize) / 3,
+            };
+            let ok = dice.below(100) < chance;
+            let staked = matches!(id, GameId::Flaw | GameId::Dial);
+            let points = if staked { let (win, loss) = sharp::stake(level, 0.9); if ok { win } else { loss } } else if ok { 52 } else { 0 };
+            log.add(Round { day: state::key(then), game: id.id().into(), q: String::new(), sure: staked.then_some(sharp::SURE[level]), ok, points, daily: true });
+        }
+    }
+    log
+}
+
+#[test]
+fn the_summary_and_the_drills_show_eight_weeks() {
+    let mut s = Session::new(Place::Drills, day(3), None);
+    s.log = practised(day(3));
+    s.open(Place::Sharp);
+    check(&s.scene(), "summary of eight weeks");
+    assert!(has(&s, "You say ") && has(&s, ", you are right ") && has(&s, " a round, ") && has(&s, " bets in 90 days"));
+    press(&mut s, Action::Open(Place::Drills));
+    let scene = s.scene();
+    check(&scene, "drills of eight weeks");
+    assert_eq!(scene.texts().iter().filter(|t| t.ends_with("% right")).count(), 4);
+    assert!(scene.items.iter().filter(|i| matches!(i, Item::Curve { .. })).count() >= 12, "a trend on each card");
+    // Scores far below and above fit too.
+    for points in [-130, 70] {
+        let mut s = Session::new(Place::Drills, day(3), None);
+        for n in 0..7 {
+            for id in sharp::today(day(3 - n)) {
+                s.log.add(Round { day: state::key(day(3 - n)), game: id.id().into(), q: String::new(), sure: Some(95), ok: points > 0, points, daily: true });
+            }
+        }
+        s.open(Place::Sharp);
+        check(&s.scene(), "summary, all the same");
+        assert!(has(&s, &run::signed(3 * points)));
+    }
+}
+
+#[test]
+fn all_drills_lead_to_each_game_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join(state::FILE);
+    let mut s = Session::new(Place::Drills, day(0), Some(store.clone()));
+    assert!(has(&s, "All drills") && has(&s, "Just for fun"));
+    for id in GameId::DRILLS.into_iter().chain(GameId::ARCHIVE) {
+        assert_eq!(press(&mut s, Action::Open(Place::Game(id))), Outcome::Resize, "{id:?}");
+        assert!(has(&s, id.title()) && s.place() == Place::Game(id));
+        // "<" and Esc go back to the page, "Skip to note" to the note.
+        assert_eq!(press(&mut s.clone(), Action::Proceed), Outcome::Back, "{id:?}");
+        assert_eq!(s.key(Key::Escape, false), Outcome::Resize, "{id:?}");
+        assert_eq!(s.place(), Place::Drills);
+        press(&mut s, Action::Open(Place::Game(id)));
+        finish(&mut s);
+        if GameId::ARCHIVE.contains(&id) {
+            // The clock stops with the game.
+            let clock = s.clock();
+            s.tick(5000);
+            assert_eq!((s.clock(), footer(&s).1.as_str()), (clock, "Continue"), "{id:?}");
+            press(&mut s, Action::Proceed);
+        }
+        assert_eq!(s.place(), Place::Drills, "{id:?}");
+    }
+    let log = GamesState::load(&store);
+    assert!(GameId::ARCHIVE.into_iter().all(|g| log.result(day(0), g).is_some()));
+    assert_eq!((log.rounds.len(), log.rounds.iter().any(|r| r.daily)), (12, false));
+    assert_eq!(s.scene().items.iter().filter(|i| matches!(i, Item::Icon { icon: Icon::Check, .. })).count(), 5);
+    // Practising again deals other questions.
+    let asked: std::collections::HashSet<&String> = log.rounds.iter().filter(|r| r.game == "flaw").map(|r| &r.q).collect();
+    assert_eq!(asked.len(), 3);
+    // The keyboard walks the tiles and opens one.
+    let mut s = Session::new(Place::Drills, day(0), None);
+    for key in [Key::Right, Key::Down, Key::Down, Key::Down, Key::Left, Key::Up] {
+        assert_eq!(s.key(key, false), Outcome::Redraw);
+    }
+    check(&s.scene(), "drills, by keyboard");
+    s.key(Key::Enter, false);
+    assert!(matches!(s.place(), Place::Game(_)));
+    // A game left half played goes on where it stopped.
+    let mut s = Session::new(Place::Drills, day(0), None);
+    press(&mut s, Action::Open(Place::Game(GameId::Lexis)));
+    s.key(Key::Char('q'), false);
+    s.tick(9000);
+    press(&mut s, Action::Back);
+    press(&mut s, Action::Open(Place::Game(GameId::Lexis)));
+    let Game::Lexis(g) = &s.game else { unreachable!() };
+    assert_eq!((g.typing(), s.clock().as_str()), ("Q", "0:09"));
+}
+
+#[test]
+fn the_note_shows_one_card_and_a_quiet_link() {
+    let mut today = Card::default();
+    let scene = picker(640.0, &today, None, None);
+    check(&scene, "card");
+    assert_eq!((scene.w, scene.h), (640.0, 104.0));
+    assert_eq!(scene.texts(), ["Today's game", "All drills", "Daily Sharp", "3 rounds, 3 min"]);
+    assert_eq!(scene.hits.iter().map(|h| h.action).collect::<Vec<_>>(), [Action::Open(Place::Drills), Action::Open(Place::Sharp)]);
+    assert_eq!((scene.action_at(320.0, 60.0), scene.action_at(630.0, 10.0), scene.action_at(20.0, 10.0)), (Some(Action::Open(Place::Sharp)), Some(Action::Open(Place::Drills)), None));
+    today.played = 2;
+    assert!(picker(640.0, &today, None, None).texts().contains(&"2 of 3 rounds played"));
+    // Played: the check, the score, and how true the confidence has been.
+    let today = Card::of(&practised(day(3)), day(3));
+    let scene = picker(640.0, &today, Some(Place::Sharp), Some(Place::Sharp));
+    check(&scene, "card, played");
+    assert!(scene.texts().contains(&format!("{} points today", run::signed(today.score.unwrap())).as_str()) && scene.texts().contains(&"Calibration"));
+    assert!(scene.items.iter().any(|i| matches!(i, Item::Icon { icon: Icon::Check, .. })) && scene.items.iter().any(|i| matches!(i, Item::Curve { .. })));
+    assert_eq!((picker_step(1, 0), picker_step(0, -1), picker_step(0, 1), picker_step(-1, 0)), (Place::Drills, Place::Drills, Place::Sharp, Place::Sharp));
 }
 
 #[test]
 fn back_dismiss_and_escape_leave_the_game() {
-    let mut s = Session::new(GameId::Groups, day(0));
+    let mut s = game(GameId::Groups, day(0));
     s.set_dismiss("Close");
     assert_eq!(footer(&s).0, "Close");
     assert_eq!(press(&mut s, Action::Back), Outcome::Back);
@@ -276,7 +462,7 @@ fn back_dismiss_and_escape_leave_the_game() {
 
 #[test]
 fn the_clock_counts_and_the_pointer_lights_what_it_is_over() {
-    let mut s = Session::new(GameId::Trivia, day(0));
+    let mut s = game(GameId::Trivia, day(0));
     assert!(!s.tick(400));
     assert!(!s.tick(400));
     assert!(s.tick(400), "a new second is something to draw");
@@ -301,48 +487,55 @@ fn the_clock_counts_and_the_pointer_lights_what_it_is_over() {
     assert_eq!(lane_y(&s), Some(row.y));
 }
 
+/// A run of practice with `drill` on the table.
+fn with(drill: Drill) -> Session {
+    let mut s = game(drill.id(), day(0));
+    let Game::Run(run) = &mut s.game else { unreachable!() };
+    run.drill = drill;
+    s
+}
+
 #[test]
-fn digits_by_keyboard_and_a_refused_step() {
-    let mut s = Session::new(GameId::Digits, day(0));
-    let p = digits::puzzle(day(0));
-    assert!(has(&s, &p.target.to_string()) && has(&s, "TARGET") && has(&s, "Closest") && has(&s, "Pick a number"));
-    // The smallest minus the largest is refused: a line says why and nothing is added to the trail.
+fn a_drill_counts_down_and_time_ends_it() {
+    let mut s = game(GameId::Digits, day(0));
+    assert_eq!(s.clock(), "0:30");
+    let clock = |s: &Session| s.scene().items.iter().find_map(|i| if let Item::Text { text, color, .. } = i { (*text == s.clock()).then_some(*color) } else { None }).unwrap();
+    assert!(s.tick(19_000) && clock(&s) == TERTIARY);
+    assert!(s.tick(1_000) && s.clock() == "0:10" && clock(&s) == AMBER);
     s.key(Key::Char('1'), false);
-    s.key(Key::Char('-'), false);
-    s.key(Key::Char('6'), false);
-    assert!(has(&s, "whole number above zero"));
-    s.tick(NOTICE_MS + 1);
-    assert!(has(&s, "Closest"));
-    // Largest times the smallest that is not 1, by the cursor: the step shows, undo takes it back.
-    s.key(Key::Char('1'), false);
-    s.key(Key::Char('6'), false);
-    s.key(Key::Char('x'), false);
-    let small = p.numbers.iter().position(|v| *v > 1).unwrap();
-    s.key(Key::Char(char::from(b'1' + small as u8)), false);
-    let product = p.numbers[5] * p.numbers[small];
-    assert!(has(&s, &format!("{} \u{00D7} {} = ", p.numbers[5], p.numbers[small])) && has(&s, &product.to_string()));
-    assert!(!has(&s, "Pick a number"));
-    s.key(Key::Backspace, false);
-    assert!(has(&s, "Pick a number"));
-    // Arrows walk the cursor over the numbers from where the last press was; Space picks.
-    s.key(Key::Char('1'), false);
-    s.key(Key::Char('1'), false);
+    s.tick(20_000);
+    assert!(has(&s, "0:00") && footer(&s).1 == "Next" && !s.tick(500), "answered: the clock rests");
+    // A pause (the panel closed) costs nothing, and the next round starts with its full time.
+    s.pause();
+    assert_eq!(s.key(Key::Enter, false), Outcome::Redraw);
+    assert_eq!(s.clock(), "0:30");
+}
+
+#[test]
+fn flaw_by_keyboard() {
+    let mut s = with(Drill::Flaw(Flaw::new(0)));
+    let item = Flaw::new(0).item();
+    let picked = |s: &Session| if let Game::Run(run) = &s.game && let Drill::Flaw(g) = &run.drill { g.picked() } else { unreachable!() };
+    assert!(s.scene().hit_of(Action::Sure(1)).is_none(), "a part comes first");
+    s.key(Key::Enter, false);
+    assert_eq!(picked(&s), None);
+    s.key(Key::Down, false);
+    s.key(Key::Down, false);
+    s.key(Key::Up, false);
+    assert_eq!(picked(&s), Some(0));
+    s.key(Key::Char(char::from(b'1' + item.flaw as u8)), false);
+    assert!(!has(&s, item.why.0), "nothing is given away");
     s.key(Key::Right, false);
-    s.key(Key::Space, false);
-    let Game::Digits(g) = &s.game else { unreachable!() };
-    assert_eq!(g.first(), Some(1));
-    assert_eq!(s.key(Key::Char('?'), false), Outcome::Redraw, "any key shows the cursor");
-    // Solved by its own solution: the status turns to the count of steps.
-    let mut done = Session::new(GameId::Digits, day(0));
-    finish(&mut done);
-    assert!(has(&done, &format!("Exact in {} steps", p.solution.len())));
-    assert_eq!(done.result(), Some(format!("Exact \u{00B7} {} steps", p.solution.len())));
-    assert_eq!(done.key(Key::Enter, false), Outcome::Back);
+    s.key(Key::Right, false);
+    s.key(Key::Enter, false);
+    assert!(has(&s, "+70 points") && has(&s, item.why.0));
+    assert_eq!(s.key(Key::Enter, false), Outcome::Redraw);
+    assert_eq!(picked(&s), None, "the next round");
 }
 
 #[test]
 fn groups_shows_banners_one_away_and_the_mistakes_left() {
-    let mut s = Session::new(GameId::Groups, day(0));
+    let mut s = game(GameId::Groups, day(0));
     let Game::Groups(g) = &s.game else { unreachable!() };
     let board = g.board();
     let place = |s: &Session, w: &str| {
@@ -441,7 +634,7 @@ fn groups_notice_has_its_own_lane_on_every_board() {
     // Every board of forty days, with none, one and two groups found: a near miss says "One away" between the
     // words and the buttons, never on them.
     for n in 0..40 {
-        let mut s = Session::new(GameId::Groups, day(n));
+        let mut s = game(GameId::Groups, day(n));
         for found in 0..3 {
             let Game::Groups(g) = &s.game else { unreachable!() };
             let (board, words) = (g.board(), g.words());
@@ -489,7 +682,7 @@ fn notice_faded_keeps_its_place(s: &Session) {
 
 #[test]
 fn lexis_types_on_both_keyboards_and_says_what_is_wrong() {
-    let mut s = Session::new(GameId::Lexis, day(0));
+    let mut s = game(GameId::Lexis, day(0));
     let answer = lexis::answer(day(0)).to_uppercase();
     assert_eq!(s.scene().hits.iter().filter(|h| matches!(h.action, Action::Letter(_))).count(), 26);
     // Too short, then no word: a line for each, and the letters stay to be corrected.
@@ -526,7 +719,7 @@ fn lexis_types_on_both_keyboards_and_says_what_is_wrong() {
     assert!(s.scene().hits.iter().all(|h| !matches!(h.action, Action::Letter(_))), "the keyboard is done");
     assert_eq!(s.key(Key::Enter, false), Outcome::Back);
     // Six misses show the word.
-    let mut lost = Session::new(GameId::Lexis, day(0));
+    let mut lost = game(GameId::Lexis, day(0));
     let misses: Vec<&str> = ["crane", "about", "light", "would", "seven", "funny", "major"].into_iter().filter(|w| w.to_uppercase() != answer).take(6).collect();
     for w in misses {
         for c in w.chars() {
@@ -540,7 +733,7 @@ fn lexis_types_on_both_keyboards_and_says_what_is_wrong() {
 
 #[test]
 fn pulse_runs_on_the_clock_and_space_is_match() {
-    let mut s = Session::new(GameId::Pulse, day(0));
+    let mut s = game(GameId::Pulse, day(0));
     assert!(has(&s, "2-back") && has(&s, "3-back") && has(&s, "0 / 20") && has(&s, "Same square as 2 steps back? Match."));
     assert!(s.scene().hit_of(Action::Match).is_none(), "Match waits for Play");
     s.key(Key::Char('3'), false);
@@ -567,7 +760,7 @@ fn pulse_runs_on_the_clock_and_space_is_match() {
     let Game::Pulse(g) = &s.game else { unreachable!() };
     assert!(!g.running());
     // A whole perfect round.
-    let mut done = Session::new(GameId::Pulse, day(0));
+    let mut done = game(GameId::Pulse, day(0));
     finish(&mut done);
     let Game::Pulse(g) = &done.game else { unreachable!() };
     assert_eq!((g.hits(), g.misses(), g.false_alarms()), (g.matches(), 0, 0));
@@ -577,7 +770,7 @@ fn pulse_runs_on_the_clock_and_space_is_match() {
 
 #[test]
 fn chrono_swaps_moves_locks_and_shows_why() {
-    let mut s = Session::new(GameId::Chrono, day(0));
+    let mut s = game(GameId::Chrono, day(0));
     let five = timeline::events(day(0));
     assert!(has(&s, "Earliest on top") && has(&s, "Lock order") && has(&s, "Drag a card to its place, press two cards to swap them"));
     assert!(five.iter().all(|e| has(&s, e.title) && has(&s, e.place) && !has(&s, &timeline::year_label(e.year))), "years stay hidden until the lock");
@@ -627,7 +820,7 @@ fn chrono_swaps_moves_locks_and_shows_why() {
     assert!(has(&s, "True order"));
     assert_eq!(s.key(Key::Enter, false), Outcome::Back);
     // Locked as dealt: the thread bows where the true order jumps, and the tally adds up to five.
-    let mut dealt = Session::new(GameId::Chrono, day(0));
+    let mut dealt = game(GameId::Chrono, day(0));
     press(&mut dealt, Action::Lock);
     let Game::Chrono(g) = &dealt.game else { unreachable!() };
     let (exact, close, off) = g.tally();
@@ -660,7 +853,7 @@ fn settle(s: &mut Session) {
 
 #[test]
 fn chrono_drags_a_card_to_its_row_and_the_others_glide_aside() {
-    let mut s = Session::new(GameId::Chrono, day(0));
+    let mut s = game(GameId::Chrono, day(0));
     let five = timeline::events(day(0));
     let title = |card: usize| five[card].title;
     let place = |s: &Session, row: usize| s.scene().hit_of(Action::Card(row)).unwrap();
@@ -787,7 +980,7 @@ fn chrono_drags_a_card_to_its_row_and_the_others_glide_aside() {
 fn chrono_glides_by_the_clock_not_by_the_frame_count() {
     // The same 96 ms in six frames or in one coarse tick leave a card at the same place, give or take a point.
     let glide = |frames: &[u32]| {
-        let mut s = Session::new(GameId::Chrono, day(0));
+        let mut s = game(GameId::Chrono, day(0));
         let title = timeline::events(day(0))[0].title;
         press(&mut s, Action::Card(0));
         press(&mut s, Action::Card(4));
@@ -805,101 +998,83 @@ fn chrono_glides_by_the_clock_not_by_the_frame_count() {
 }
 
 #[test]
-fn dial_drags_nudges_locks_and_adds_up() {
-    let mut s = Session::new(GameId::Dial, day(0));
-    let Game::Dial(g) = &s.game else { unreachable!() };
-    let p = g.prompt();
-    assert!(has(&s, p.q) && has(&s, "Lock guess") && has(&s, "Drag the needle") && has(&s, " / 300"));
-    assert!(!has(&s, p.why));
-    // A press on the ruler puts the needle there; dragging follows the pointer, also outside the ruler.
+fn dial_drags_both_handles_and_stakes() {
+    let range = |s: &Session| if let Game::Run(run) = &s.game && let Drill::Dial(g) = &run.drill { g.range() } else { unreachable!() };
+    let p = Dial::new(0).prompt();
+    let mut s = with(Drill::Dial(Dial::new(0)));
     let well = s.scene().hit_of(Action::Ruler).unwrap();
-    let (x0, x1, y) = (PAD + 20.0, W - PAD - 20.0, well.y + 50.0);
-    s.pointer_down(x0, y);
-    let value = |s: &Session| {
-        let Game::Dial(g) = &s.game else { unreachable!() };
-        g.value()
-    };
-    assert_eq!(value(&s), p.min);
-    assert_eq!(s.pointer_move((x0 + x1) / 2.0, y - 300.0), Outcome::Redraw);
-    assert_eq!(value(&s), p.start());
-    s.pointer_move(x1 + 500.0, y);
-    assert_eq!(value(&s), p.max);
-    assert_eq!(s.pointer_move(x1 + 600.0, y), Outcome::None, "already at the end");
-    assert_eq!(s.pointer_up(x1 + 600.0, y), Outcome::Redraw);
-    assert_eq!(s.pointer_move(x0, y), Outcome::None, "the drag is over: the needle stays");
-    assert_eq!(value(&s), p.max);
-    // The buttons and the arrows step; Shift steps ten.
-    press(&mut s, Action::Nudge(-1));
-    s.key(Key::Left, false);
-    s.key(Key::Left, true);
-    assert!((value(&s) - (p.max - 12.0 * p.step)).abs() < 1e-9);
-    s.key(Key::Right, false);
-    assert!((value(&s) - (p.max - 11.0 * p.step)).abs() < 1e-9);
-    // On the mark: 100 points, the truth and the takeaway show, the needle is fixed.
-    let Game::Dial(g) = &mut s.game else { unreachable!() };
-    g.set(p.answer);
-    assert_eq!(s.key(Key::Enter, false), Outcome::Redraw);
-    assert!(has(&s, "Next round") && has(&s, p.why) && has(&s, "Exact") && has(&s, ", 100 points") && has(&s, "100"));
-    assert!(s.scene().hit_of(Action::Ruler).is_none() && s.scene().hit_of(Action::Nudge(1)).is_none());
-    assert!(s.scene().items.iter().any(|i| matches!(i, Item::Triangle { color, .. } if *color == GREEN)), "the truth's marker");
-    // Two more rounds left where they start: the bracket and the signed distance show.
-    press(&mut s, Action::Lock);
-    let Game::Dial(g) = &s.game else { unreachable!() };
-    let (p2, start) = (g.prompt(), g.prompt().start());
-    assert!(has(&s, p2.q) && has(&s, "Lock guess"));
+    let (x, y) = (|f: f64| PAD + 24.0 + f as f32 * (INNER - 48.0), well.y + 60.0);
+    // Taking a handle does not move it; a drag does, also outside the well, and never past the other one.
+    let before = range(&s);
+    s.pointer_down(x(p.fraction(before[0])) + 3.0, y);
+    assert_eq!(range(&s), before);
+    assert_eq!(s.pointer_move(x(0.1), y - 300.0), Outcome::Redraw);
+    assert_eq!(range(&s), [p.at(0.1), before[1]]);
+    s.pointer_move(x(0.95), y);
+    assert!(range(&s)[0] < before[1]);
+    s.pointer_up(x(0.95), y);
+    s.pointer_move(x(0.2), y);
+    assert!(range(&s)[0] > p.at(0.5), "the drag is over: the handle stays");
+    // A press beside the handles brings the nearer one there, and a narrower range raises the stakes.
+    let wide = with(Drill::Dial(Dial::new(0)));
+    s.pointer_down(x(0.1), y);
+    s.pointer_up(x(0.1), y);
+    assert_eq!(range(&s)[0], p.at(0.1));
+    assert!(has(&wide, "+36 or \u{2212}30") && !has(&s, "+36 or"), "{:?}", s.scene().texts());
+    // The keyboard: Space changes hands, the arrows move (ten steps with Shift), up and down choose the confidence.
     s.key(Key::Space, false);
-    let sign = if start > p2.answer { "+" } else { "\u{2212}" };
-    assert!(has(&s, &format!("{sign}{}", p2.with_unit((start - p2.answer).abs()))), "{:?}", s.scene().texts());
-    assert!(has(&s, &format!("You said {}, ", p2.with_unit(start))) && has(&s, &p2.off(start)));
+    let high = range(&s)[1];
+    s.key(Key::Left, true);
+    s.key(Key::Right, false);
+    assert!(range(&s)[1] < high && range(&s)[0] == p.at(0.1));
+    s.key(Key::Down, false);
     s.key(Key::Enter, false);
-    s.key(Key::Enter, false);
-    let Game::Dial(g) = &s.game else { unreachable!() };
-    let total = g.total();
-    assert!(s.finished() && total >= 100);
-    assert_eq!(s.result(), Some(format!("{total}/300")));
-    assert!(has(&s, &format!("{total} of 300 today")));
-    assert!(s.scene().hit_of(Action::Lock).is_none());
-    assert_eq!(s.key(Key::Enter, false), Outcome::Back);
+    let scene = s.scene();
+    assert!(scene.hit_of(Action::Ruler).is_none() && has(&s, p.why) && has(&s, &p.with_unit(p.answer)) && has(&s, " points"));
+    let Game::Run(run) = &s.game else { unreachable!() };
+    assert_eq!(run.done()[0].sure, Some(50));
 }
 
 #[test]
-fn verdict_reveals_both_values_and_keeps_the_streak() {
-    let mut s = Session::new(GameId::Verdict, day(0));
-    let Game::Verdict(g) = &s.game else { unreachable!() };
-    let (duel, sides, winner) = (g.duel(), g.sides(), g.winner());
-    assert!(has(&s, duel.q) && has(&s, sides[0].title) && has(&s, sides[1].sub) && has(&s, "or"));
-    assert!(!has(&s, sides[0].shown) && !has(&s, duel.why) && !has(&s, &duel.gap()), "nothing is given away");
-    // The arrow for the winning side: both values, the gap, the takeaway, a green mark and a streak of 1.
-    assert_eq!(s.key(if winner == 0 { Key::Left } else { Key::Right }, false), Outcome::Redraw);
-    assert!(has(&s, sides[0].shown) && has(&s, sides[1].shown) && has(&s, duel.why) && has(&s, &duel.gap()) && has(&s, duel.axis));
+fn verdict_asks_for_the_side_then_the_reason() {
+    let g = Verdict::new(0, Rng::new(1));
+    let (duel, winner) = (g.duel(), g.winner());
+    let mut s = with(Drill::Verdict(g));
+    assert!(has(&s, duel.q) && has(&s, "or") && s.scene().hit_of(Action::Reason(duel.reason)).is_none());
+    s.key(if winner == 0 { Key::Right } else { Key::Left }, false);
+    assert!(has(&s, "What makes it stronger?") && !has(&s, duel.why.0));
+    s.key(Key::Up, false);
+    let at = Reason::ALL.iter().position(|r| *r == duel.reason).unwrap();
+    (0..at).for_each(|_| { s.key(Key::Right, false); });
+    s.key(Key::Enter, false);
+    assert!(has(&s, duel.why.0) && has(&s, "+60") && s.scene().hit_of(Action::Side(0)).is_none());
     assert!(s.scene().items.iter().any(|i| matches!(i, Item::Icon { icon: Icon::Check, .. })));
-    assert_eq!(footer(&s).1, "Next duel");
-    assert!(s.scene().hit_of(Action::Side(0)).is_none(), "answered: the cards are closed");
-    s.key(Key::Left, false);
-    let Game::Verdict(g) = &s.game else { unreachable!() };
-    assert_eq!((g.round(), g.streak(), g.results()), (0, 1, &[true][..]));
-    // Enter goes on; a wrong pick shows the cross and ends the streak.
-    assert_eq!(s.key(Key::Enter, false), Outcome::Redraw);
-    let Game::Verdict(g) = &s.game else { unreachable!() };
-    let wrong = 1 - g.winner();
-    press(&mut s, Action::Side(wrong));
-    assert!(s.scene().items.iter().any(|i| matches!(i, Item::Icon { icon: Icon::X, .. })));
-    let Game::Verdict(g) = &s.game else { unreachable!() };
-    assert_eq!((g.round(), g.streak()), (1, 0));
-    for _ in 2..5 {
-        s.key(Key::Space, false);
-        let Game::Verdict(g) = &s.game else { unreachable!() };
-        let right = g.winner();
-        s.key(Key::Char(if right == 0 { '1' } else { '2' }), false);
-    }
-    assert_eq!(s.result().as_deref(), Some("4/5"));
-    assert_eq!(footer(&s).1, "Continue");
-    assert_eq!(s.key(Key::Enter, false), Outcome::Back);
+    let mut wrong = with(Drill::Verdict(Verdict::new(0, Rng::new(1))));
+    press(&mut wrong, Action::Side(1 - winner));
+    press(&mut wrong, Action::Reason(duel.reason));
+    assert!(wrong.scene().items.iter().any(|i| matches!(i, Item::Icon { icon: Icon::X, .. })));
+}
+
+#[test]
+fn digits_types_on_the_pad_and_the_keyboard() {
+    let mut s = with(Drill::Digits(Digits::new(0, Rng::new(3))));
+    assert!(has(&s, "Within 2% counts") && s.scene().hit_of(Action::Submit).is_none());
+    press(&mut s, Action::Pad('6'));
+    s.key(Key::Char('5'), false);
+    press(&mut s, Action::Pad('.'));
+    s.key(Key::Char('5'), false);
+    press(&mut s, Action::Pad('k'));
+    assert!(has(&s, "65.5k"));
+    press(&mut s, Action::Erase);
+    s.key(Key::Backspace, false);
+    assert!(has(&s, "65.") && !has(&s, "65.5"));
+    press(&mut s, Action::Submit);
+    assert!(has(&s, "It is ") && has(&s, "Divide by ") && s.scene().hit_of(Action::Pad('1')).is_none());
 }
 
 #[test]
 fn trivia_marks_right_and_wrong_and_says_why() {
-    let mut s = Session::new(GameId::Trivia, day(0));
+    let mut s = game(GameId::Trivia, day(0));
     let Game::Trivia(g) = &s.game else { unreachable!() };
     let (q, correct) = (g.question(), g.correct());
     assert!(has(&s, q.q) && has(&s, &q.topic.label().to_uppercase()) && q.options.iter().all(|o| has(&s, o)) && !has(&s, q.why));
@@ -932,8 +1107,50 @@ fn trivia_marks_right_and_wrong_and_says_why() {
 }
 
 // What the views look like, for checking by eye without a Mac or a PC:
-// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored games_proof` writes one HTML page with every view as
-// SVG (the real font, icons and lane), over a black desktop with a wash of colour, as a panel sits on glass.
+// `LIVAE_PROOF_DIR=dir cargo test -p livae-core -- --ignored games_proof` writes a page for every view as SVG (the real
+// font, icons and lane), over a black desktop with a wash of colour, as a panel sits on glass; `every-flaw.html` and
+// its like show each question a drill can deal, answered.
+
+/// The evening note around its card, as the Windows app lays it out (`livae-win`, journal.rs).
+fn note(today: &Card) -> Scene {
+    const SIDE: f32 = 40.0;
+    const ROOM: f32 = 640.0;
+    let mut s = Scene::new(720.0, 0.0);
+    s.text("Friday, 04.12.2026", SIDE, 36.0, 300.0, 28.0, LABEL, SECONDARY, Align::Left);
+    let mut right = SIDE + ROOM;
+    for (i, label) in crate::journal::DAY_LABELS.iter().enumerate().rev() {
+        let w = Style { weight: Weight::Medium, ..SMALL }.width(label).ceil() + 24.0;
+        right -= w;
+        s.fill(right, 36.0, w, 28.0, 14.0, if i == 3 { Color::day(3) } else { Color::white(0.06) });
+        s.text(*label, right, 36.0, w, 28.0, Style { weight: Weight::Medium, ..SMALL }, if i == 3 { Color::black(1.0) } else { SECONDARY }, Align::Center);
+        right -= 6.0;
+    }
+    let card = picker(ROOM, today, None, None);
+    s.items.extend(card.items.into_iter().map(|i| i.moved(SIDE, 86.0)));
+    let note = 86.0 + PICKER_HEIGHT + 26.0;
+    s.fill(SIDE - 12.0, note - 12.0, ROOM + 24.0, 202.0, R_CONTROL, Color::black(1.0));
+    s.text("What did today teach you?", SIDE, note, ROOM, 36.0, Style::new(24.0, Weight::Regular, 36.0), TERTIARY, Align::Left);
+    let rule = note + 210.0;
+    s.fill(SIDE, rule, ROOM, 1.0, 0.0, Color::white(0.08));
+    let y = rule + 19.0;
+    let mut x = SIDE;
+    for (name, yes) in [("Exercise", true), ("Read 20 pages", false)] {
+        s.stroke(x, y + 12.0, 16.0, 16.0, 4.0, 1.0, Color::white(0.4));
+        if yes {
+            s.fill(x, y + 12.0, 16.0, 16.0, 4.0, GREEN);
+            s.icon(Icon::Check, x + 2.0, y + 14.0, 12.0, Color::black(1.0));
+        }
+        let w = LABEL.width(name).ceil();
+        s.text(name, x + 24.0, y, w + 2.0, 40.0, LABEL, SECONDARY, Align::Left);
+        x += 24.0 + w + 16.0;
+    }
+    s.fill(SIDE + ROOM - 96.0, y, 96.0, 40.0, 12.0, Color::white(0.06));
+    s.text("Save", SIDE + ROOM - 96.0, y, 96.0, 40.0, BUTTON, TEXT.alpha(0.45), Align::Center);
+    s.text("0 / 90", SIDE + ROOM - 170.0, y, 62.0, 40.0, LABEL, TERTIARY, Align::Right);
+    s.text("Snooze 15 min", SIDE + ROOM - 290.0, y, 104.0, 40.0, BUTTON, SECONDARY, Align::Right);
+    s.h = y + 68.0;
+    s
+}
 
 fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1033,20 +1250,73 @@ fn games_proof() {
     let mut pages: Vec<(String, String)> = Vec::new();
     let mut add = |name: &str, scene: &Scene| pages.push((name.to_string(), page(name, scene)));
 
-    let done: Vec<(GameId, String)> = vec![(GameId::Lexis, "3/6".into()), (GameId::Dial, "264/300".into()), (GameId::Digits, "Exact \u{00B7} 4 steps".into())];
-    add("picker", &picker(640.0, &done, Some(GameId::Groups), None));
-    for id in GameId::ALL {
-        let mut s = Session::new(id, date);
+    // The note, before and after; the day's three rounds and its summary; all drills.
+    let log = practised(date);
+    let mut before = log.clone();
+    before.rounds.retain(|r| r.day != state::key(date));
+    add("note-1-first-evening", &note(&Card::default()));
+    add("note-2-before", &note(&Card::of(&before, date)));
+    add("note-3-played", &note(&Card::of(&log, date)));
+    let mut s = Session::new(Place::Drills, date, None);
+    s.log = before;
+    s.open(Place::Sharp);
+    for n in 0..ROUNDS {
+        s.tick(14_000);
+        add(&format!("sharp-{}-open", n + 1), &s.scene());
+        answer(&mut s, n != 1);
+        add(&format!("sharp-{}-answered", n + 1), &s.scene());
+        press(&mut s, Action::Proceed);
+    }
+    add("sharp-4-summary", &s.scene());
+    press(&mut s, Action::Open(Place::Drills));
+    add("drills-1", &s.scene());
+    add("drills-2-first-evening", &Session::new(Place::Drills, date, None).scene());
+    add("sharp-5-summary-first-evening", &{
+        let mut s = Session::new(Place::Sharp, date, None);
+        (0..ROUNDS).for_each(|_| {
+            answer(&mut s, true);
+            press(&mut s, Action::Proceed);
+        });
+        s.scene()
+    });
+
+    // Every question of every drill: in play, and answered.
+    for id in GameId::DRILLS {
+        let count = [Flaw::count(), Dial::count(), Verdict::count(), Digits::count()][GameId::DRILLS.iter().position(|g| *g == id).unwrap()];
+        for at in 0..count {
+            let mut s = with(match id {
+                GameId::Flaw => Drill::Flaw(Flaw::new(at)),
+                GameId::Dial => Drill::Dial(Dial::new(at)),
+                GameId::Verdict => Drill::Verdict(Verdict::new(at, Rng::new(at as u64))),
+                _ => Drill::Digits(Digits::new(at, Rng::new(at as u64))),
+            });
+            s.tick(21_000);
+            let first = match id {
+                GameId::Flaw => Some(Action::Part(at % 4)),
+                GameId::Verdict => Some(Action::Side(0)),
+                _ => None,
+            };
+            if at % 3 == 1 && let Some(a) = first {
+                press(&mut s, a);
+            }
+            if id == GameId::Digits {
+                "65.5".chars().for_each(|c| { s.key(Key::Char(c), false); });
+                s.keys = false;
+            }
+            add(&format!("every-{}-{at:02}-a", id.id()), &s.scene());
+            while id == GameId::Digits && has(&s, "6") && s.scene().hit_of(Action::Erase).is_some() {
+                press(&mut s, Action::Erase);
+            }
+            answer(&mut s, at % 4 != 3);
+            add(&format!("every-{}-{at:02}-b", id.id()), &s.scene());
+        }
+    }
+
+    for id in GameId::ARCHIVE {
+        let mut s = game(id, date);
         s.tick(7000);
-        add(&format!("{}-1-start", id.id()), &s.scene());
         // A telling middle state of each.
         match id {
-            GameId::Digits => {
-                press(&mut s, Action::Tile(0));
-                press(&mut s, Action::Op(digits::Op::Mul));
-                press(&mut s, Action::Tile(5));
-                press(&mut s, Action::Op(digits::Op::Add));
-            }
             GameId::Groups => {
                 let Game::Groups(g) = &s.game else { unreachable!() };
                 let (board, words) = (g.board(), g.words());
@@ -1096,39 +1366,16 @@ fn games_proof() {
                 s.pointer_move(hit.x + 200.0, hit.y + 30.0 + 90.0);
                 s.tick(1000);
             }
-            GameId::Dial => {
-                s.pointer_down(380.0, 420.0);
-                s.pointer_up(380.0, 420.0);
-            }
-            GameId::Verdict | GameId::Trivia => {
-                let hit = s.scene().hit_of(if id == GameId::Verdict { Action::Side(1) } else { Action::Answer(1) }).unwrap();
+            _ => {
+                let hit = s.scene().hit_of(Action::Answer(1)).unwrap();
                 s.pointer_move(hit.x + 30.0, hit.y + 20.0);
             }
         }
-        add(&format!("{}-2-playing", id.id()), &s.scene());
-        match id {
-            GameId::Chrono | GameId::Dial => {
-                press(&mut s, Action::Lock);
-            }
-            GameId::Verdict => {
-                let Game::Verdict(g) = &s.game else { unreachable!() };
-                let wrong = 1 - g.winner();
-                press(&mut s, Action::Side(wrong));
-            }
-            GameId::Trivia => {
-                let Game::Trivia(g) = &s.game else { unreachable!() };
-                let wrong = (g.correct() + 1) % 4;
-                press(&mut s, Action::Answer(wrong));
-            }
-            _ => {}
-        }
-        if matches!(id, GameId::Chrono | GameId::Dial | GameId::Verdict | GameId::Trivia) {
-            add(&format!("{}-3-revealed", id.id()), &s.scene());
-        }
-        let mut end = Session::new(id, date);
+        add(&format!("{}-1-playing", id.id()), &s.scene());
+        let mut end = game(id, date);
         end.tick(83_000);
         finish(&mut end);
-        add(&format!("{}-4-finished", id.id()), &end.scene());
+        add(&format!("{}-2-finished", id.id()), &end.scene());
     }
     drop(add);
     let style = format!(
@@ -1137,9 +1384,13 @@ fn games_proof() {
         face(500, "LivaeSans-Medium.ttf"),
         face(600, "LivaeSans-SemiBold.ttf")
     );
-    for (name, body) in &pages {
-        std::fs::write(dir.join(format!("{name}.html")), format!("<!doctype html><meta charset=utf-8><style>{style}</style><main>{body}</main>")).unwrap();
+    let write = |name: &str, body: &str| std::fs::write(dir.join(format!("{name}.html")), format!("<!doctype html><meta charset=utf-8><style>{style}</style><main>{body}</main>")).unwrap();
+    // A page for each view, and one for each drill with all its questions.
+    for (name, body) in pages.iter().filter(|(n, _)| !n.starts_with("every-")) {
+        write(name, body);
     }
-    let all: String = pages.iter().map(|(_, b)| b.as_str()).collect();
-    std::fs::write(dir.join("all.html"), format!("<!doctype html><meta charset=utf-8><style>{style}</style><main>{all}</main>")).unwrap();
+    for id in GameId::DRILLS {
+        let of = format!("every-{}", id.id());
+        write(&of, &pages.iter().filter(|(n, _)| n.starts_with(&of)).map(|(_, b)| b.as_str()).collect::<String>());
+    }
 }
