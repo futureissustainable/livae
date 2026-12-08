@@ -19,6 +19,8 @@ use super::GameId;
 
 /// The file's name inside the app's data folder.
 pub const FILE: &str = "games-state.json";
+/// A day's entry for how the evening's drill ended ("played" or "skipped"): no game has this id.
+const EVENING: &str = "evening";
 /// Days kept: enough for a year's look back, small enough to read on every open.
 const KEEP_DAYS: i64 = 400;
 
@@ -83,6 +85,21 @@ impl GamesState {
         true
     }
 
+    /// How the evening's drill of `date` ended: "played" or "skipped"; None until it has.
+    pub fn evening(&self, date: NaiveDate) -> Option<&str> {
+        self.days.get(&key(date)).and_then(|d| d.get(EVENING)).map(String::as_str)
+    }
+
+    /// The first ending counts. True when stored.
+    pub fn set_evening(&mut self, date: NaiveDate, played: bool) -> bool {
+        let day = self.days.entry(key(date)).or_default();
+        if day.contains_key(EVENING) {
+            return false;
+        }
+        day.insert(EVENING.to_string(), if played { "played" } else { "skipped" }.to_string());
+        true
+    }
+
     /// Drop days more than `KEEP_DAYS` before `today`, and names that are not dates.
     fn prune(&mut self, today: NaiveDate) {
         let keep = |day: &str| NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok_and(|d| (today - d).num_days() <= KEEP_DAYS);
@@ -116,6 +133,16 @@ pub fn record(path: &Path, date: NaiveDate, game: GameId, result: &str) -> io::R
 pub fn record_round(path: &Path, date: NaiveDate, round: Round) -> io::Result<()> {
     let mut state = GamesState::load(path);
     if state.add(round) {
+        state.prune(date);
+        state.save(path)?;
+    }
+    Ok(())
+}
+
+/// Record how the evening's drill of `date` ended (played to the end, or skipped), the same way.
+pub fn record_evening(path: &Path, date: NaiveDate, played: bool) -> io::Result<()> {
+    let mut state = GamesState::load(path);
+    if state.set_evening(date, played) {
         state.prune(date);
         state.save(path)?;
     }
@@ -157,6 +184,13 @@ mod tests {
         // No copy is left behind.
         let names: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, [FILE]);
+        // How the evening's drill ended sits beside the results; the first ending counts.
+        assert_eq!(GamesState::load(&path).evening(day(2)), None);
+        record_evening(&path, day(2), false).unwrap();
+        record_evening(&path, day(2), true).unwrap();
+        let kept = GamesState::load(&path);
+        assert_eq!((kept.evening(day(2)), kept.evening(day(1))), (Some("skipped"), None));
+        assert_eq!(kept.result(day(2), GameId::Trivia), Some("2/3"));
     }
 
     #[test]

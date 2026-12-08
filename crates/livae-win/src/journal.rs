@@ -1,16 +1,15 @@
-//! The evening journal: Vesper's prompt in Livae's glass, laid out as the Mac's notebook (design D): the date and the
-//! day's rating small on top, the note large in the middle, the habits and Save in the footer. It asks at the hour in
-//! the settings (checked every 30 s and on wake), snoozes, comes back to the front until today is saved, and edits
+//! The evening popup: one calm screen at a time (Mateus, 07.12.2026), the journal or today's drill, never both, as
+//! on the Mac. The journal's face (date, the day's five words, each habit's check and cross, the hairline that fills
+//! to the 90-character floor, More, the dismiss text and Save) is laid out once in `livae_core::games::view::note` and
+//! drawn here with Direct2D by `crate::games`; drills are the core's `Session` on the same glass, and
+//! `livae_core::evening` says what comes first and what follows Save and the drill. It asks at the hour in the
+//! settings (checked every 30 s and on wake), snoozes, comes back to the front until the evening is done, and edits
 //! today's entry. Entries are written by `livae_core::journal` in Vesper's format, so the Obsidian file stays one
 //! journal. While Vesper still runs, Livae never asks on its own; opening it from the tray still works.
 //!
-//! Between the top row and the note sits one card, the day's "Daily Sharp", with "All drills" over it (`[journal]
-//! games`). Either opens in place of the note, in the same panel; the layouts and rules come from `livae_core::games`
-//! and are drawn by `crate::games`. The note's text, rating and answers wait untouched behind it.
-//!
-//! The panel is drawn with Direct2D. The note is a native multi-line EDIT (IME, selection, undo) on a black page:
-//! GDI controls draw opaque only outside DWM's glass, so this one window gives up the glass frame. Behind the panel,
-//! a click-through blur of the monitor (a layered window, so clicks reach the apps under it, as on the Mac).
+//! The note is a native multi-line EDIT (IME, selection, undo) on a black page: GDI controls draw opaque only outside
+//! DWM's glass, so this one window gives up the glass frame. Behind the panel, a click-through blur of the monitor
+//! (a layered window, so clicks reach the apps under it, as on the Mac).
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -18,20 +17,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 
-use livae_core::field::Field;
-use livae_core::games::sharp::Card;
-use livae_core::games::view::{self as gview, Key as GameKey, Outcome, Place, Session};
+use livae_core::evening::{self, Role, Step};
 use livae_core::games;
-use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_COLORS, DAY_LABELS, MIN_CHARS};
-use livae_core::settings::Habit;
+use livae_core::games::state::GamesState;
+use livae_core::games::view::note::{self as face, Face, Press};
+use livae_core::games::view::{self as gview, Action, Key as GameKey, Outcome, Place, Session};
+use livae_core::journal::{self as core, DoneCache, Draft, Entry, Mode, NaiveDate, Schedule, Tracker, DAY_LABELS, MIN_CHARS};
+use livae_core::settings::{EveningFlow, Habit};
 use livae_core::tokens::{self, color::dark};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL};
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush, GetDC, GetStockObject, GetTextFaceW, InvalidateRect,
     ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateRectRgn, SetWindowRgn, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_NOPREFIX,
+    BLACK_BRUSH, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateRectRgn, SetWindowRgn, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_NOPREFIX,
     DT_WORDBREAK, FW_NORMAL, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
@@ -40,37 +39,10 @@ use windows::Win32::UI::Controls::{WM_MOUSELEAVE, EM_EMPTYUNDOBUFFER, EM_GETRECT
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::glass::{self, gfx, Font, Rgba, Surface, SECONDARY, TERTIARY, TEXT};
+use crate::glass::{self, Rgba, Surface};
 use crate::{app, config, shell};
 
-const W: f32 = 720.0;
-const PAD_TOP: f32 = 36.0;
-const PAD_X: f32 = 40.0;
-const PAD_BOTTOM: f32 = 28.0;
-const INNER: f32 = W - 2.0 * PAD_X;
-/// Top row (date and rating pills), the note, a hairline, the footer.
-const TOP_ROW: f32 = 28.0;
-const NOTE_GAP: f32 = 26.0;
-const NOTE_H: f32 = 190.0;
-const NOTE_SIZE: f32 = 24.0;
-const RULE_GAP: f32 = 20.0;
-const FOOTER_GAP: f32 = 18.0;
-const BUTTON_H: f32 = 40.0;
-const SAVE_W: f32 = 96.0;
-const PILL_RADIUS: f32 = 12.0;
-/// Space between footer items. Habit chips wrap onto more lines (8 apart) when they do not fit beside Save.
-const ITEM_GAP: f32 = 16.0;
-/// Between the dismiss text, the counter and Save.
-const RIGHT_GAP: f32 = 12.0;
-const CHIP_H: f32 = 28.0;
-const LINE_GAP: f32 = 8.0;
-/// Habit chips keep this room around their content for the focus outline.
-const CHIP_MARGIN: f32 = 4.0;
-const BOX: f32 = 16.0;
-const ADD_W: f32 = 28.0;
-const EDIT_W: f32 = 180.0;
-/// The hint or error line under the note; the note gives up this height while it shows.
-const NOTICE_H: f32 = 24.0;
+const W: f32 = face::W;
 /// The black page the note sits on reaches this far past its text.
 const PAGE_PAD: f32 = 12.0;
 /// Black over the full-screen blur, so the desktop behind stays quiet on an OLED screen.
@@ -79,22 +51,21 @@ const BACKDROP_WASH: f32 = 0.3;
 const REFRONT_MS: u32 = 25_000;
 /// `--journal` and test copies write here, inside the data folder, never in the vault.
 const TEST_FILE: &str = "journal-test.md";
-const ERROR_TEXT: &str = "Could not save. Check the file and retry.";
-const PLACEHOLDER: &str = "What did today teach you?";
 const NOTE_ID: usize = 1;
 const NAG_TIMER: usize = 1;
 const REFRONT_TIMER: usize = 2;
-/// While a game shows: its clock, its fading lines and Pulse's steps, ten times a second; every frame while a
+/// While a drill shows: its clock, its fading lines and Pulse's steps, ten times a second; every frame while a
 /// card glides to its place (`Session::animating`).
 const GAME_TIMER: usize = 3;
 const GAME_TICK_MS: u32 = 100;
 const GAME_FRAME_MS: u32 = 16;
-/// Between the top row and the games, and (with `NOTE_GAP`) between the games and the note.
-const PICKER_GAP: f32 = 22.0;
 /// A test copy's finished games, beside its `journal-test.md`: never the real `games-state.json`.
 const GAMES_TEST_FILE: &str = "games-state-test.json";
-const RENAME: u32 = 1;
-const REMOVE: u32 = 2;
+/// The More menu's items.
+const MORE_YEAR: u32 = 1;
+const MORE_HABITS: u32 = 2;
+const MORE_DRILL: u32 = 3;
+const MORE_ALL: u32 = 4;
 
 #[derive(Default)]
 struct Sched {
@@ -102,72 +73,6 @@ struct Sched {
     /// Set by `show_test`: every read and write goes to this file instead.
     test_file: Option<PathBuf>,
     done: DoneCache,
-}
-
-/// The inline habit name field: adding a new habit, or renaming the one at an index.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Edit {
-    Add,
-    Rename(usize),
-}
-
-/// The line under the note: nothing, what Save still needs, or a failed save.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Notice {
-    None,
-    Hint,
-    Error,
-}
-
-/// What has the keyboard: the note (the EDIT itself), or one of the drawn controls (the panel window).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Focus {
-    Note,
-    Rating(usize),
-    /// The day's card or "All drills" (arrows move between them); also where the keyboard is while a game shows.
-    Game(Place),
-    Habit(usize),
-    Add,
-    Name,
-    Dismiss,
-    Save,
-}
-
-/// Something the pointer can press.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hit {
-    Rating(usize),
-    Game(Place),
-    Habit(usize),
-    Add,
-    Name,
-    Dismiss,
-    Save,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Item {
-    Chip(usize),
-    Add,
-    Editor,
-}
-
-/// Where everything goes, in DIPs from the panel's top left.
-struct Layout {
-    h: f32,
-    /// Where "Today's game" and its card start; None with the games turned off.
-    picker_y: Option<f32>,
-    note_y: f32,
-    lift: f32,
-    rule_y: f32,
-    /// Rating pills: x and width (y is PAD_TOP).
-    days: Vec<(f32, f32)>,
-    /// Footer items: what, x, y, width (a chip's width without its focus margin).
-    items: Vec<(Item, f32, f32, f32)>,
-    ry: f32,
-    dismiss: (f32, f32),
-    count: (f32, f32),
-    save_x: f32,
 }
 
 struct Ui {
@@ -184,36 +89,27 @@ struct Ui {
     date: NaiveDate,
     /// The rating, the habit answers and the entry they edit, until Save.
     draft: Draft,
-    /// Each habit's run of Yes days up to yesterday; today's answer is added live.
-    streak_base: Vec<(String, u32)>,
-    editing: Option<Edit>,
-    name: Field,
-    caret: bool,
-    /// The first half of a character outside the BMP, waiting for its second WM_CHAR.
-    high: Option<u16>,
-    notice: Notice,
-    /// The hint shown, or the failed save's path and reason.
-    notice_text: String,
+    /// The last Save failed: its path and reason.
+    error: Option<String>,
     saving: bool,
     showing: bool,
-    focus: Focus,
+    /// Where the keyboard is on the face; None: the note.
+    focus: Option<Action>,
     note_empty: bool,
     /// The window in front before the prompt; it gets the keyboard back when the prompt closes.
     prev: HWND,
     h: f32,
-    /// The day's games, once opened; they show instead of the note while `in_game`.
+    /// The day's drills, once opened, and why one shows in place of the journal.
     game: Option<Session>,
-    in_game: bool,
+    role: Option<Role>,
     game_clock: Instant,
-    /// The game's clock runs at the frame pace now.
+    /// The drill's clock runs at the frame pace now.
     game_fast: bool,
-    /// What the day's card shows.
-    today: Card,
-    /// What of the card and its link is under the pointer.
-    hover: Option<Place>,
+    /// What of the face is under the pointer.
+    hover: Option<Action>,
     /// WM_MOUSELEAVE is asked for.
     tracking: bool,
-    /// Where the note's panel rests (pixels), and the work area it was centred in: a game's panel is centred there too.
+    /// Where the journal's panel rests (pixels), and the work area it was centred in: a drill's panel is centred there too.
     origin: POINT,
     work: RECT,
 }
@@ -243,17 +139,22 @@ fn schedule() -> Schedule {
     config::get().journal.schedule()
 }
 
+fn flow() -> EveningFlow {
+    config::get().journal.evening
+}
+
+/// Today's drill, from the pool in the settings.
+fn todays_drill(day: NaiveDate) -> Place {
+    config::get().journal.drills.today(day)
+}
+
+/// Today's drill is over: played to its end, skipped, or played anyway.
+fn drill_done(day: NaiveDate) -> bool {
+    evening::drill_done(&GamesState::load(&games_store()), day, todays_drill(day))
+}
+
 fn colorref(c: [u8; 3]) -> COLORREF {
     COLORREF(c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16)
-}
-
-fn rgb(c: [u8; 3]) -> Rgba {
-    Rgba(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0)
-}
-
-fn day_color(i: usize) -> Rgba {
-    let (r, g, b) = DAY_COLORS[i];
-    rgb([r, g, b])
 }
 
 /// The journal file: the test file under `--test` or after `show_test`, else the one in the settings.
@@ -267,24 +168,6 @@ pub fn file() -> PathBuf {
     livae_core::settings::expand(&config::get().journal.file, &config::home())
 }
 
-/// The games picker is part of the note (`[journal] games`).
-fn games_on() -> bool {
-    config::get().journal.games
-}
-
-/// Where "Today's game" starts in the note, under the top row; None with the games turned off.
-fn picker_y() -> Option<f32> {
-    games_on().then_some(PAD_TOP + TOP_ROW + PICKER_GAP)
-}
-
-/// The card or the link over it at (x, y) of the note's panel.
-fn picker_at(x: f32, y: f32) -> Option<Place> {
-    match gview::picker(INNER, &Card::default(), None, None).action_at(x - PAD_X, y - picker_y()?) {
-        Some(gview::Action::Open(g)) => Some(g),
-        _ => None,
-    }
-}
-
 /// Where finished games are recorded: `games-state.json` in the data folder; a test copy (and anything opened with
 /// `--journal`) keeps its own file, as it keeps its own journal.
 fn games_store() -> PathBuf {
@@ -292,10 +175,15 @@ fn games_store() -> PathBuf {
     config::data_dir().join(if test { GAMES_TEST_FILE } else { games::state::FILE })
 }
 
-/// Whether `day` has an entry; the file is read again only when it changed.
+/// Whether `day` has a journal entry; the file is read again only when it changed.
 fn done_on(day: NaiveDate) -> bool {
     let path = file();
     SCHED.with(|s| s.borrow_mut().done.get(&path, day))
+}
+
+/// The evening of `day` is over: the journal is saved, or with the drill alone, the drill is over.
+fn evening_done(day: NaiveDate) -> bool {
+    if flow().asks_journal() { done_on(day) } else { drill_done(day) }
 }
 
 /// Vesper still running: it owns the evening prompt until the owner retires it.
@@ -303,22 +191,17 @@ fn vesper_running() -> bool {
     shell::running("Vesper.exe")
 }
 
-/// The note (or a game in its place) is on screen.
+/// The journal (or a drill in its place) is on screen.
 pub fn showing() -> bool {
     with(|u| u.showing).unwrap_or(false)
 }
 
-fn text_w(text: &str, size: f32, medium: bool) -> f32 {
-    let weight = if medium { DWRITE_FONT_WEIGHT_MEDIUM } else { DWRITE_FONT_WEIGHT_NORMAL };
-    gfx().width(text, &gfx().format(Font::Sans, size, weight, false, false))
-}
-
-/// The note's font: the panel's sans at 24, in the monitor's pixels.
+/// The note's font: the panel's sans at the face's note size, in the monitor's pixels.
 fn note_font(scale: f32) -> HFONT {
     let make = |face: &str| unsafe {
         let face = HSTRING::from(face);
         CreateFontW(
-            -((NOTE_SIZE * scale).round() as i32),
+            -((face::NOTE_SIZE * scale).round() as i32),
             0,
             0,
             0,
@@ -383,7 +266,7 @@ extern "system" fn note_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
         WM_CHAR if matches!(wparam.0, 0x09 | 0x1B | 0x0A | 0x01 | 0x7F) => LRESULT(0),
         WM_SETFOCUS => {
             with(|u| {
-                u.focus = Focus::Note;
+                u.focus = None;
                 u.paint();
             });
             pass()
@@ -421,7 +304,7 @@ unsafe fn draw_placeholder(hwnd: HWND, dc: HDC) {
         SetBkMode(dc, TRANSPARENT);
         let mut r = RECT::default();
         SendMessageW(hwnd, EM_GETRECT, None, Some(LPARAM(&mut r as *mut RECT as isize)));
-        let mut text: Vec<u16> = PLACEHOLDER.encode_utf16().collect();
+        let mut text: Vec<u16> = face::PLACEHOLDER.encode_utf16().collect();
         let _ = HideCaret(Some(hwnd));
         DrawTextW(dc, &mut text, &mut r, DT_NOPREFIX | DT_WORDBREAK);
         let _ = ShowCaret(Some(hwnd));
@@ -571,24 +454,17 @@ fn build() -> Ui {
         mode: Mode::Early,
         date: core::day(core::now()),
         draft: Draft::default(),
-        streak_base: Vec::new(),
-        editing: None,
-        name: Field::default(),
-        caret: true,
-        high: None,
-        notice: Notice::None,
-        notice_text: String::new(),
+        error: None,
         saving: false,
         showing: false,
-        focus: Focus::Note,
+        focus: None,
         note_empty: true,
         prev: HWND::default(),
         h: 400.0,
         game: None,
-        in_game: false,
+        role: None,
         game_clock: Instant::now(),
         game_fast: false,
-        today: Card::default(),
         hover: None,
         tracking: false,
         origin: POINT::default(),
@@ -643,10 +519,6 @@ impl Ui {
         (dip * self.scale).round() as i32
     }
 
-    fn answer(&self, key: &str) -> Option<bool> {
-        self.draft.answer(key)
-    }
-
     fn note_text(&self) -> String {
         String::from_utf16_lossy(&edit_text(self.note)).replace("\r\n", "\n")
     }
@@ -664,129 +536,56 @@ impl Ui {
         self.note_empty = text.is_empty();
     }
 
-    /// Fill the form for `mode`: today's entry when editing, the kept draft after a snooze, else empty.
+    /// Fill the journal for `mode`: today's entry once it is written, the kept draft after a snooze, else empty.
     fn prepare(&mut self, mode: Mode) {
         let today = core::day(core::now());
         self.mode = mode;
         self.date = today;
         self.saving = false;
-        self.editing = None;
-        self.notice = Notice::None;
-        self.focus = Focus::Note;
-        // A prompt always opens on the note; a game half played today goes on when it is opened again.
-        if self.in_game {
-            self.in_game = false;
-            unsafe {
-                let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
-                let _ = ShowWindow(self.note, SW_SHOWNA);
-            }
+        self.error = None;
+        self.focus = None;
+        self.hover = None;
+        // A prompt opens on its first step; a drill half played today goes on when it is opened again.
+        if self.role.is_some() {
+            self.leave_game();
         }
         if self.game.as_ref().is_some_and(|g| g.date() != today) {
             self.game = None;
         }
-        self.hover = None;
-        self.today = Card::load(&games_store(), today);
         let keys = keys(&habits());
-        let saved = (mode == Mode::Edit).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
+        let saved = done_on(today).then(|| core::parse(&file(), today).ok().flatten().unwrap_or_default());
         if let Some(note) = self.draft.prepare(saved, today, &keys) {
             self.set_note(&note);
         }
-        self.streak_base = core::streaks_before(&file(), &keys, today);
     }
 
     fn dismiss_title(&self) -> String {
-        match self.mode {
-            Mode::Due => format!("Snooze {} min", config::get().journal.snooze_min.max(1)),
-            Mode::Early => "Close".into(),
-            Mode::Edit => "Cancel".into(),
-        }
+        self.mode.dismiss_label(config::get().journal.snooze_min)
     }
 
-    /// Place everything from the top down. The footer grows by a line when the habits wrap, and the panel with it.
-    fn layout(&self) -> Layout {
-        let habits = habits();
-        let picker_y = picker_y();
-        let note_y = picker_y.map_or(PAD_TOP + TOP_ROW, |y| y + gview::PICKER_HEIGHT) + NOTE_GAP;
-        let lift = if self.notice == Notice::None { 0.0 } else { NOTICE_H };
-        let rule_y = note_y + NOTE_H + RULE_GAP;
-        let footer_y = rule_y + 1.0 + FOOTER_GAP;
-
-        // Right: the dismiss text, the counter and Save, 12 apart; the habits get everything left of them. The
-        // dismiss button's 8 pt sides belong to the gaps around its text.
-        let dismiss_w = text_w(&self.dismiss_title(), 14.0, true).ceil() + 16.0;
-        let count_w = text_w("000 / 90", 14.0, false).ceil() + 2.0;
-        let right_w = (dismiss_w - 16.0) + RIGHT_GAP + count_w + RIGHT_GAP + SAVE_W;
-        let avail = INNER - right_w - ITEM_GAP;
-
-        // Habits flow left to right, then the add button (or the name field).
-        let mut items: Vec<(Item, f32)> = Vec::new();
-        for (i, h) in habits.iter().enumerate() {
-            if self.editing == Some(Edit::Rename(i)) {
-                items.push((Item::Editor, EDIT_W));
-            } else {
-                items.push((Item::Chip(i), self.chip_width(h)));
-            }
-        }
-        items.push(if self.editing == Some(Edit::Add) { (Item::Editor, EDIT_W) } else { (Item::Add, ADD_W) });
-        // A line breaks only when the habits do not fit; the last habit and the add button move as one, so the
-        // button never starts a line alone.
-        let last = items.len() - 1;
-        let mut placed = vec![(0usize, 0.0f32); items.len()];
-        let (mut x, mut line, mut i) = (0.0f32, 0usize, 0usize);
-        while i < items.len() {
-            let end = if i + 1 == last { last } else { i };
-            let unit: f32 = (i..=end).map(|k| items[k].1).sum::<f32>() + ITEM_GAP * (end - i) as f32;
-            if x > 0.0 && x + unit > avail {
-                line += 1;
-                x = 0.0;
-            }
-            for (k, slot) in placed.iter_mut().enumerate().take(end + 1).skip(i) {
-                *slot = (line, x);
-                x += items[k].1 + ITEM_GAP;
-            }
-            i = end + 1;
-        }
-        let lines = line + 1;
-        let block = lines as f32 * CHIP_H + (lines - 1) as f32 * LINE_GAP;
-        let footer = block.max(BUTTON_H);
-        let block_top = footer_y + (footer - block) / 2.0;
-        let items = items.iter().zip(placed).map(|(&(it, w), (l, x))| (it, PAD_X + x, block_top + l as f32 * (CHIP_H + LINE_GAP), w)).collect();
-
-        let ry = footer_y + (footer - BUTTON_H) / 2.0;
-        let save_x = W - PAD_X - SAVE_W;
-        let count_x = save_x - RIGHT_GAP - count_w;
-        let dismiss_x = count_x - RIGHT_GAP + 8.0 - dismiss_w;
-
-        let mut days = vec![(0.0, 0.0); DAY_LABELS.len()];
-        let mut right = W - PAD_X;
-        for (i, label) in DAY_LABELS.iter().enumerate().rev() {
-            let w = text_w(label, 13.0, true).ceil() + 24.0;
-            right -= w;
-            days[i] = (right, w);
-            right -= 6.0;
-        }
-
-        Layout { h: footer_y + footer + PAD_BOTTOM, picker_y, note_y, lift, rule_y, days, items, ry, dismiss: (dismiss_x, dismiss_w), count: (count_x, count_w), save_x }
+    fn panel_focused(&self) -> bool {
+        unsafe { GetFocus() == self.panel.hwnd }
     }
 
-    /// A habit's current streak: the run up to yesterday, plus today when Yes, ended by No.
-    fn streak(&self, h: &Habit) -> u32 {
-        let base = self.streak_base.iter().find(|(k, _)| *k == h.key).map_or(0, |(_, n)| *n);
-        core::streak_with(base, self.answer(&h.key))
+    /// The face as it stands.
+    fn face(&self) -> face::Laid {
+        Face {
+            saving: self.saving,
+            error: self.error.is_some(),
+            dismiss: self.dismiss_title(),
+            hover: self.hover,
+            focus: self.focus.filter(|_| self.panel_focused()),
+            ..Face::of(&self.draft, &habits(), self.note_text(), self.date)
+        }
+        .lay()
     }
 
-    /// Box, gap, name, and the streak when there is one.
-    fn chip_width(&self, h: &Habit) -> f32 {
-        let n = self.streak(h);
-        BOX + 8.0 + text_w(&h.label, 14.0, false).ceil() + if n >= 2 { 6.0 + text_w(&format!("{n} days"), 14.0, false).ceil() } else { 0.0 }
-    }
-
-    /// Size the panel and the note for the layout, then draw.
+    /// Size the panel and the note for the face, then draw.
     fn place(&mut self) {
-        let l = self.layout();
-        self.h = l.h;
+        let laid = self.face();
+        self.h = laid.scene.h;
         if self.panel.visible() {
-            // The note keeps its top left and grows downwards; a game's panel is centred where the note's was.
+            // The journal keeps its top left and grows downwards; a drill's panel is centred where the journal's was.
             let (x, y, w, h) = self.frame();
             let mut now = RECT::default();
             unsafe {
@@ -797,9 +596,9 @@ impl Ui {
                 }
             }
         }
-        let note_h = NOTE_H - l.lift - PAGE_PAD;
+        let (nx, ny, nw, nh) = laid.note;
         unsafe {
-            let _ = MoveWindow(self.note, self.px(PAD_X), self.px(l.note_y), self.px(INNER), self.px(note_h), true);
+            let _ = MoveWindow(self.note, self.px(nx), self.px(ny), self.px(nw), self.px(nh), true);
         }
         if self.note_clipped {
             self.freeze_note();
@@ -807,11 +606,7 @@ impl Ui {
         self.paint();
     }
 
-    fn panel_focused(&self) -> bool {
-        unsafe { GetFocus() == self.panel.hwnd }
-    }
-
-    /// A game in place of the note: its scene from the core, drawn over the same glass.
+    /// A drill in place of the journal: its scene from the core, drawn over the same glass.
     fn paint_game(&mut self) {
         let Some(scene) = self.game.as_ref().map(Session::scene) else { return };
         let dark_glass = config::get().glass.max(0.85) as f32;
@@ -824,152 +619,26 @@ impl Ui {
     }
 
     fn paint(&mut self) {
-        if self.in_game {
+        if self.role.is_some() {
             return self.paint_game();
         }
-        let l = self.layout();
-        let cursor = match self.focus {
-            Focus::Game(g) if self.panel_focused() => Some(g),
-            _ => None,
-        };
-        let picker = l.picker_y.map(|y| (y, gview::picker(INNER, &self.today, self.hover, cursor)));
-        let entry = self.entry();
-        let keys = keys(&habits());
-        let habits = habits();
-        let n = entry.note_len();
-        let complete = entry.is_complete(&keys) && !self.saving;
-        let ring = self.panel_focused().then_some(self.focus);
+        let laid = self.face();
         let dark_glass = config::get().glass.max(0.85) as f32;
-        let date = core::date_label(self.date);
-        let (day, saving, notice, notice_text) = (self.draft.day, self.saving, self.notice, self.notice_text.clone());
-        let dismiss = self.dismiss_title();
-        let chips: Vec<(String, Option<bool>, u32)> = habits.iter().map(|h| (h.label.clone(), self.answer(&h.key), self.streak(h))).collect();
-        let (name, caret) = (self.name.clone(), self.caret && self.panel_focused());
-        let g = gfx();
-        let small = g.format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_NORMAL, false, false);
-        let small_right = g.format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_NORMAL, false, true);
-        let label = g.format(Font::Sans, 14.0, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
-        let pill = g.format(Font::Sans, 13.0, DWRITE_FONT_WEIGHT_MEDIUM, false, false);
-        let focus_ring = rgb(dark::FOCUS);
-        let mut at = None;
         let note_frame = self.note_frame.as_ref();
+        let (nx, ny, nw, nh) = laid.note;
         self.panel.draw(self.scale, |c| {
             c.glass(dark_glass);
-            let centred = |c: &mut glass::Canvas, text: &str, fmt, x: f32, y: f32, w: f32, h: f32, color| {
-                let tw = g.width(text, fmt);
-                c.text(text, fmt, x + ((w - tw) / 2.0).round(), y, tw + 2.0, h, color);
-            };
-            let ring_around = |c: &mut glass::Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32| c.outline(x - 3.0, y - 3.0, w + 6.0, h + 6.0, radius + 3.0, 1.0, focus_ring, None);
-
-            // Top row: the date; the ratings as small pills, only the chosen one in its colour.
-            c.text(&date, &small, PAD_X, PAD_TOP, 300.0, TOP_ROW, SECONDARY);
-            for (i, &(x, w)) in l.days.iter().enumerate() {
-                let on = day == Some(i);
-                c.round(x, PAD_TOP, w, TOP_ROW, TOP_ROW / 2.0, if on { day_color(i) } else { glass::white(0.06) });
-                centred(c, DAY_LABELS[i], &pill, x, PAD_TOP, w, TOP_ROW, if on { rgb(dark::CANVAS) } else { SECONDARY });
-                if ring == Some(Focus::Rating(i)) {
-                    ring_around(c, x, PAD_TOP, w, TOP_ROW, TOP_ROW / 2.0);
-                }
-            }
-
-            // Today's game: one card.
-            if let Some((y, scene)) = &picker {
-                crate::games::draw(c, scene, PAD_X, *y, 1.0);
-            }
-
-            // The note's black page (the EDIT draws the text on it).
-            let radius = tokens::radius::CONTROL as f32;
-            c.round(PAD_X - PAGE_PAD, l.note_y - PAGE_PAD, INNER + 2.0 * PAGE_PAD, NOTE_H - l.lift + PAGE_PAD, radius, Rgba(0.0, 0.0, 0.0, 1.0));
+            // The note's black page, no edge (the EDIT draws the text on it; GDI draws opaque).
+            c.round(nx - PAGE_PAD, ny - PAGE_PAD, nw + 2.0 * PAGE_PAD, nh + 2.0 * PAGE_PAD - 4.0, tokens::radius::CONTROL as f32, Rgba(0.0, 0.0, 0.0, 1.0));
             if let Some(frame) = note_frame {
-                let h = NOTE_H - l.lift - PAGE_PAD;
-                c.control(frame, PAD_X, l.note_y, INNER, h);
+                c.control(frame, nx, ny, nw, nh);
             }
-
-            // The line under the note: what Save still needs, or a failed save with its mark.
-            if notice != Notice::None {
-                let text = if notice == Notice::Error { ERROR_TEXT } else { notice_text.as_str() };
-                let y = l.note_y + NOTE_H - NOTICE_H;
-                c.text(text, &small_right, PAD_X, y, INNER, NOTICE_H, TEXT);
-                if notice == Notice::Error {
-                    let tw = g.width(text, &small);
-                    let icon = livae_core::icons::Icon::TriangleAlert;
-                    c.icon(icon, 14.0, W - PAD_X - tw - 23.0, y + (NOTICE_H - 14.0) / 2.0, rgb(tokens::color::status::ERROR));
-                }
-            }
-
-            c.fill(PAD_X, l.rule_y, INNER, 1.0, glass::white(0.08));
-
-            // Footer, left: the habits, then the add button or the name field.
-            for &(item, x, y, w) in &l.items {
-                match item {
-                    Item::Chip(i) => {
-                        let Some((text, answer, streak)) = chips.get(i) else { continue };
-                        if ring == Some(Focus::Habit(i)) {
-                            c.outline(x - CHIP_MARGIN, y, w + 2.0 * CHIP_MARGIN, CHIP_H, 8.0, 1.0, focus_ring, None);
-                        }
-                        // A check box: dashed while unanswered, filled for Yes, a minus for No.
-                        let top = y + ((CHIP_H - BOX) / 2.0).round();
-                        match answer {
-                            Some(true) => c.round(x, top, BOX, BOX, 5.0, TEXT),
-                            Some(false) => {
-                                c.outline(x, top, BOX, BOX, 5.0, 1.5, rgb(dark::CONTROL_LINE), None);
-                                c.fill(x + 4.5, top + BOX / 2.0 - 0.75, BOX - 9.0, 1.5, SECONDARY);
-                            }
-                            None => c.outline(x, top, BOX, BOX, 5.0, 1.5, rgb(dark::CONTROL_LINE), Some(&[2.5 / 1.5, 2.0 / 1.5])),
-                        }
-                        let tx = x + BOX + 8.0;
-                        let tw = g.width(text, &small).ceil();
-                        c.text(text, &small, tx, y, tw + 2.0, CHIP_H, if *answer == Some(true) { TEXT } else { SECONDARY });
-                        if *streak >= 2 {
-                            let s = format!("{streak} days");
-                            c.text(&s, &small, tx + tw + 6.0, y, g.width(&s, &small) + 2.0, CHIP_H, TERTIARY);
-                        }
-                    }
-                    Item::Add => {
-                        c.round(x, y, ADD_W, CHIP_H, CHIP_H / 2.0, glass::white(0.06));
-                        centred(c, "+", &label, x, y, ADD_W, CHIP_H, SECONDARY);
-                        if ring == Some(Focus::Add) {
-                            ring_around(c, x, y, ADD_W, CHIP_H, CHIP_H / 2.0);
-                        }
-                    }
-                    Item::Editor => {
-                        c.round(x, y, EDIT_W, CHIP_H, CHIP_H / 2.0, glass::white(0.06));
-                        at = Some(c.field_at(&name, &small, x + 12.0, y + 4.0, EDIT_W - 24.0, 20.0, "New habit", caret));
-                    }
-                }
-            }
-
-            // Footer, right: the quiet dismiss text, the counter, Save (an outline until the form is complete, then
-            // the light primary button).
-            let (dx, dw) = l.dismiss;
-            centred(c, &dismiss, &label, dx, l.ry, dw, BUTTON_H, SECONDARY);
-            if ring == Some(Focus::Dismiss) {
-                ring_around(c, dx, l.ry, dw, BUTTON_H, PILL_RADIUS);
-            }
-            let (cx, cw) = l.count;
-            c.text(&format!("{n} / {MIN_CHARS}"), &small_right, cx, l.ry + 10.0, cw, 20.0, if n >= MIN_CHARS { TEXT } else { SECONDARY });
-            let title = if saving { "Saving\u{2026}" } else { "Save" };
-            if complete {
-                c.round(l.save_x, l.ry, SAVE_W, BUTTON_H, PILL_RADIUS, rgb(dark::ACTION));
-                centred(c, title, &label, l.save_x, l.ry, SAVE_W, BUTTON_H, rgb(dark::ACTION_TEXT));
-            } else {
-                c.outline(l.save_x, l.ry, SAVE_W, BUTTON_H, PILL_RADIUS, 1.0, glass::white(0.16), None);
-                centred(c, title, &label, l.save_x, l.ry, SAVE_W, BUTTON_H, SECONDARY);
-            }
-            if ring == Some(Focus::Save) {
-                ring_around(c, l.save_x, l.ry, SAVE_W, BUTTON_H, PILL_RADIUS);
-            }
+            crate::games::draw(c, &laid.scene, 0.0, 0.0, 1.0);
         });
-        // The system caret (never shown) follows the name field's, so an IME opens its window there.
-        if let (Some((x, y, _)), true) = (at, self.panel_focused()) {
-            unsafe {
-                let _ = SetCaretPos(self.px(x), self.px(y));
-            }
-        }
         self.finish_motion();
     }
 
-    /// The counter, the placeholder, the live hint and Save; on every keystroke in the note.
+    /// The placeholder and the face; on every keystroke in the note.
     fn note_changed(&mut self) {
         if self.note_clipped {
             self.freeze_note();
@@ -981,220 +650,57 @@ impl Ui {
                 let _ = InvalidateRect(Some(self.note), None, true);
             }
         }
-        if self.notice == Notice::Hint {
-            match core::missing(&self.entry(), &keys(&habits())) {
-                Some(hint) => self.notice_text = hint.to_string(),
-                None => {
-                    self.notice = Notice::None;
-                    self.place();
-                    return;
-                }
-            }
-        }
         self.paint();
     }
 
-    /// The line under the note: a hint (what Save still needs) or a failed save.
-    fn set_notice(&mut self, notice: Notice, text: &str) {
-        self.notice = notice;
-        self.notice_text = text.to_string();
-        self.place();
-    }
-
-    fn toggle(&mut self, index: usize) {
-        let Some(h) = habits().into_iter().nth(index) else { return };
-        self.draft.toggle(&h.key);
-        self.after_answer();
-    }
-
-    fn choose(&mut self, day: usize) {
-        if day < DAY_LABELS.len() {
-            self.draft.day = Some(day);
-            self.after_answer();
-        }
-    }
-
-    /// A rating or a habit changed: the hint follows, and chips may change width.
-    fn after_answer(&mut self) {
-        if self.notice == Notice::Hint {
-            match core::missing(&self.entry(), &keys(&habits())) {
-                Some(hint) => self.notice_text = hint.to_string(),
-                None => self.notice = Notice::None,
-            }
-        }
-        self.place();
-    }
-
-    fn set_focus(&mut self, f: Focus) {
-        self.focus = f;
-        unsafe {
-            let _ = SetFocus(Some(if f == Focus::Note { self.note } else { self.panel.hwnd }));
-        }
-        self.paint();
-    }
-
-    /// The keyboard order follows the page: the rating (its chosen day, or the first; arrows move inside it), the
-    /// note, each habit, add, dismiss, Save.
-    fn tab(&mut self, back: bool) {
-        // The name field stands where the add button or the renamed habit stands.
-        let from = match self.editing {
-            Some(Edit::Add) => Focus::Add,
-            Some(Edit::Rename(i)) => Focus::Habit(i),
-            None => self.focus,
-        };
-        if self.editing.is_some() {
-            self.finish_edit(true, false);
-        }
-        let mut stops = vec![Focus::Rating(self.draft.day.unwrap_or(0))];
-        if games_on() {
-            // The card is the stop; the arrows reach "All drills".
-            stops.push(Focus::Game(Place::Sharp));
-        }
-        stops.push(Focus::Note);
-        stops.extend((0..habits().len()).map(Focus::Habit));
-        stops.push(Focus::Add);
-        stops.push(Focus::Dismiss);
-        if !self.saving {
-            stops.push(Focus::Save);
-        }
-        let current = match from {
-            Focus::Rating(_) => Some(0),
-            Focus::Game(_) => stops.iter().position(|s| matches!(s, Focus::Game(_))),
-            f => stops.iter().position(|s| *s == f),
-        };
-        let n = stops.len();
-        let next = match current {
-            Some(c) if back => (c + n - 1) % n,
-            Some(c) => (c + 1) % n,
-            None if back => n - 1,
-            None => 0,
-        };
-        self.set_focus(stops[next]);
-    }
-
-    fn begin_edit(&mut self, edit: Edit) {
-        let text = match edit {
-            Edit::Add => String::new(),
-            Edit::Rename(i) => match habits().get(i) {
-                Some(h) => h.label.clone(),
-                None => return,
-            },
-        };
-        self.editing = Some(edit);
-        self.name.set(&text);
-        self.name.select_all();
-        self.caret = true;
-        self.focus = Focus::Name;
-        unsafe {
-            let _ = SetFocus(Some(self.panel.hwnd));
-            let _ = CreateCaret(self.panel.hwnd, None, 1, self.px(18.0));
-        }
-        app::blink_on();
-        self.place();
-    }
-
-    /// Return confirms (`strict`: an invalid name beeps and stays), Esc cancels, leaving the field keeps a valid
-    /// name. Habits change in the settings at once.
-    fn finish_edit(&mut self, confirm: bool, strict: bool) {
-        let Some(edit) = self.editing else { return };
-        let habits = habits();
-        let typed = self.name.text().to_string();
-        let renaming = match edit {
-            Edit::Add => None,
-            Edit::Rename(i) => Some(i),
-        };
-        let name = if confirm { core::habit_name_for(&typed, &habits, renaming) } else { None };
-        if confirm && strict && name.is_none() && !typed.trim().is_empty() {
-            unsafe {
-                let _ = MessageBeep(MB_OK);
-            }
-            return;
-        }
-        self.editing = None;
-        unsafe {
-            let _ = DestroyCaret();
-        }
-        match (edit, name) {
-            (Edit::Add, Some(name)) => {
-                config::update(|s| s.journal.habits.push(Habit { label: name.clone(), key: name.clone() }));
-                self.draft.add_habit(&name);
-                self.streak_base.extend(core::streaks_before(&file(), &[name], core::day(core::now())));
-            }
-            (Edit::Rename(i), Some(name)) => config::update(|s| {
-                if let Some(h) = s.journal.habits.get_mut(i) {
-                    h.label = name;
-                }
-            }),
+    /// A press on the face. Returns what to run once the prompt is let go.
+    fn press(&mut self, a: Action) -> Option<fn()> {
+        match a {
+            Action::Note(Press::More) => return Some(more_menu),
+            Action::Note(Press::Save) => return Some(save),
+            Action::Dismiss => return Some(escape),
+            // The day and the habits.
+            Action::Note(p) if p.apply(&mut self.draft, &habits()) => self.place(),
             _ => {}
         }
-        if strict || self.focus == Focus::Name {
-            self.focus = Focus::Note;
-        }
-        self.place();
-        if strict {
-            self.set_focus(Focus::Note);
-        }
+        None
     }
 
-    /// Hidden from new days only: past entries keep their lines, and an entry already holding it keeps it.
-    fn remove_habit(&mut self, index: usize) {
-        let Some(h) = habits().into_iter().nth(index) else { return };
-        config::update(|s| {
-            if index < s.journal.habits.len() {
-                s.journal.habits.remove(index);
-            }
-        });
-        self.draft.remove_habit(&h.key);
-        if matches!(self.focus, Focus::Habit(_)) {
-            self.focus = Focus::Add;
+    fn set_focus(&mut self, f: Option<Action>) {
+        self.focus = f;
+        unsafe {
+            let _ = SetFocus(Some(if f.is_none() { self.note } else { self.panel.hwnd }));
         }
-        self.place();
+        self.paint();
     }
 
-    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        let l = self.layout();
-        let inside = |bx: f32, by: f32, bw: f32, bh: f32| x >= bx && x < bx + bw && y >= by && y < by + bh;
-        if let Some(i) = l.days.iter().position(|&(dx, dw)| inside(dx, PAD_TOP, dw, TOP_ROW)) {
-            return Some(Hit::Rating(i));
-        }
-        if let Some(g) = picker_at(x, y) {
-            return Some(Hit::Game(g));
-        }
-        for &(item, ix, iy, iw) in &l.items {
-            match item {
-                Item::Chip(i) if inside(ix - CHIP_MARGIN, iy, iw + 2.0 * CHIP_MARGIN, CHIP_H) => return Some(Hit::Habit(i)),
-                Item::Add if inside(ix, iy, ADD_W, CHIP_H) => return Some(Hit::Add),
-                Item::Editor if inside(ix, iy, EDIT_W, CHIP_H) => return Some(Hit::Name),
-                _ => {}
-            }
-        }
-        if inside(l.dismiss.0, l.ry, l.dismiss.1, BUTTON_H) {
-            return Some(Hit::Dismiss);
-        }
-        inside(l.save_x, l.ry, SAVE_W, BUTTON_H).then_some(Hit::Save)
+    /// Tab: the day, each habit, the note, More, the dismiss text, Save.
+    fn tab(&mut self, back: bool) {
+        let at = if self.panel_focused() { self.focus } else { None };
+        self.set_focus(face::tab(at, self.draft.day, habits().len(), back));
     }
 
-    /// A game's panel is shown smaller on a screen too low for it (never larger, never under half).
+    /// A drill's panel is shown smaller on a screen too low for it (never larger, never under half).
     fn zoom(&self) -> f32 {
-        let Some(g) = self.game.as_ref().filter(|_| self.in_game) else { return 1.0 };
+        let Some(g) = self.game.as_ref().filter(|_| self.role.is_some()) else { return 1.0 };
         self.zoom_for(g.size().1)
     }
 
-    /// `zoom` for a game panel `h` DIPs high.
+    /// `zoom` for a drill panel `h` DIPs high.
     fn zoom_for(&self, h: f32) -> f32 {
         let room = (self.work.bottom - self.work.top) as f32 / self.scale - 16.0;
         (room / h).clamp(0.5, 1.0)
     }
 
-    /// Where the panel belongs, in pixels (x, y, width, height): the note where it opened, as high as its layout;
-    /// a game centred on the note's middle and in the work area.
+    /// Where the panel belongs, in pixels (x, y, width, height): the journal where it opened, as high as its face; a
+    /// drill centred on the journal's middle and in the work area.
     fn frame(&self) -> (i32, i32, i32, i32) {
         let note = (self.origin.x, self.origin.y, self.px(W), self.px(self.h));
-        let Some(g) = self.game.as_ref().filter(|_| self.in_game) else { return note };
+        let Some(g) = self.game.as_ref().filter(|_| self.role.is_some()) else { return note };
         self.game_frame(g.size())
     }
 
-    /// Where the panel of a game `size` DIPs large belongs, in pixels.
+    /// Where the panel of a drill `size` DIPs large belongs, in pixels.
     fn game_frame(&self, size: (f32, f32)) -> (i32, i32, i32, i32) {
         let z = self.zoom_for(size.1);
         let (w, h) = (self.px(size.0 * z), self.px(size.1 * z));
@@ -1203,38 +709,28 @@ impl Ui {
         (x, y, w, h)
     }
 
-    /// Every pixel the panel may cover while this opening lasts: the note (`note`, as it opens) and, with the
-    /// games on, the tallest game's panel, which stands higher than the note and so reaches past it above and
-    /// below (every other game lies inside that one). The glass's copy of the screen is taken around all of it:
-    /// around the note alone, a tall game lost part of its refraction margin, and a check copy its lower edge.
+    /// Every pixel the panel may cover while this opening lasts: the journal (`note`, as it opens) and the tallest
+    /// drill's panel, which stands higher than the journal and so reaches past it above and below (every other drill
+    /// lies inside that one). The glass's copy of the screen is taken around all of it.
     fn reach(&self, note: RECT) -> RECT {
-        if !games_on() {
-            return note;
-        }
         let (x, y, w, h) = self.game_frame(gview::LARGEST);
         RECT { left: note.left.min(x), top: note.top.min(y), right: note.right.max(x + w), bottom: note.bottom.max(y + h) }
     }
 
-    /// Show `place` in place of the note. The note's text, rating and answers stay as they are, behind it; a game of
-    /// today that was left unfinished goes on where it stopped.
-    fn open_game(&mut self, place: Place) {
-        if self.editing.is_some() {
-            self.finish_edit(true, false);
-        }
+    /// Show `place` in place of the journal. The note's text, rating and answers stay as they are, behind it; a drill
+    /// of today that was left unfinished goes on where it stopped.
+    fn open_game(&mut self, place: Place, role: Role) {
         let today = self.date;
         match &mut self.game {
             Some(g) if g.date() == today => g.open(place),
             game => *game = Some(Session::new(place, today, Some(games_store()))),
         }
-        let dismiss = match self.mode {
-            Mode::Due => format!("Snooze {}m", config::get().journal.snooze_min.max(1)),
-            Mode::Early | Mode::Edit => "Close".to_string(),
-        };
+        let exits = role.exits(flow(), self.dismiss_title());
         if let Some(g) = &mut self.game {
-            g.set_dismiss(&dismiss);
+            g.set_exits(exits);
         }
-        self.in_game = true;
-        self.focus = Focus::Game(place);
+        self.role = Some(role);
+        self.focus = None;
         self.hover = None;
         self.game_clock = Instant::now();
         self.game_fast = false;
@@ -1248,18 +744,22 @@ impl Ui {
         self.place();
     }
 
-    /// Back to the note, exactly as it was left; the card now shows what was played.
-    fn close_game(&mut self) {
+    /// The drill's clock stops; the journal's controls are back.
+    fn leave_game(&mut self) {
         if let Some(g) = &mut self.game {
             g.pause();
         }
-        self.in_game = false;
-        self.focus = Focus::Note;
-        self.today = Card::load(&games_store(), self.date);
+        self.role = None;
+        self.focus = None;
         unsafe {
             let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
             let _ = ShowWindow(self.note, SW_SHOWNA);
         }
+    }
+
+    /// Back to the journal, exactly as it was left.
+    fn close_game(&mut self) {
+        self.leave_game();
         self.place();
         if !config::offscreen() {
             unsafe {
@@ -1268,83 +768,23 @@ impl Ui {
         }
     }
 
-    /// Keys while a drawn control has the keyboard. Returns what to run once the prompt is let go.
+    /// Keys while the face has the keyboard. Returns what to run once the prompt is let go.
     fn key(&mut self, vk: VIRTUAL_KEY) -> Option<fn()> {
-        let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) < 0 };
-        let (ctrl, shift) = (down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT));
-        if self.editing.is_some() {
-            // The habit name field owns every key but these.
-            match vk {
-                VK_ESCAPE => self.finish_edit(false, true),
-                VK_RETURN => self.finish_edit(true, true),
-                VK_TAB => self.tab(shift),
-                VK_LEFT => self.name.left(shift, ctrl),
-                VK_RIGHT => self.name.right(shift, ctrl),
-                VK_HOME => self.name.home(shift),
-                VK_END => self.name.end(shift),
-                VK_BACK => self.name.backspace(ctrl),
-                VK_DELETE => self.name.delete(ctrl),
-                k if ctrl && k.0 == b'A' as u16 => self.name.select_all(),
-                k if ctrl && k.0 == b'C' as u16 => {
-                    if let Some(t) = self.name.selected_text() {
-                        crate::clipboard::put_text(t);
-                    }
-                }
-                k if ctrl && k.0 == b'X' as u16 => {
-                    if let Some(t) = self.name.cut() {
-                        crate::clipboard::put_text(&t);
-                    }
-                }
-                k if ctrl && k.0 == b'V' as u16 => {
-                    if let Some(t) = crate::clipboard::get_text() {
-                        self.name.insert(&t);
-                    }
-                }
-                _ => {}
-            }
-            self.caret = true;
-            if self.editing.is_some() {
-                self.paint();
-            }
-            return None;
-        }
-        // On the card: the arrows move between it and "All drills", Space or Enter opens.
-        if let Focus::Game(g) = self.focus {
-            let step = match vk {
-                VK_LEFT => Some((-1, 0)),
-                VK_RIGHT => Some((1, 0)),
-                VK_UP => Some((0, -1)),
-                VK_DOWN => Some((0, 1)),
-                _ => None,
-            };
-            if let Some((dx, dy)) = step {
-                self.focus = Focus::Game(gview::picker_step(dx, dy));
-                self.paint();
-                return None;
-            }
-            if matches!(vk, VK_SPACE | VK_RETURN) {
-                self.open_game(g);
-                return None;
-            }
-        }
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         match vk {
             VK_ESCAPE => return Some(escape),
-            VK_RETURN => return Some(save),
             VK_TAB => self.tab(shift),
-            VK_SPACE => match self.focus {
-                Focus::Game(_) => {}
-                Focus::Rating(i) => self.choose(i),
-                Focus::Habit(i) => self.toggle(i),
-                Focus::Add => self.begin_edit(Edit::Add),
-                Focus::Dismiss => return Some(escape),
-                Focus::Save => return Some(save),
-                Focus::Note | Focus::Name => {}
+            VK_RETURN | VK_SPACE => match self.focus {
+                Some(a) => return self.press(a),
+                None if vk == VK_RETURN => return Some(save),
+                None => {}
             },
             VK_LEFT | VK_RIGHT => {
-                if let Focus::Rating(i) = self.focus {
-                    let j = if vk == VK_LEFT { i.saturating_sub(1) } else { (i + 1).min(DAY_LABELS.len() - 1) };
-                    self.focus = Focus::Rating(j);
-                    self.choose(j);
+                if let Some(a) = face::arrow(self.focus, if vk == VK_LEFT { -1 } else { 1 }) {
+                    if matches!(a, Action::Note(Press::Day(_))) {
+                        self.focus = Some(a);
+                    }
+                    return self.press(a);
                 }
             }
             _ => {}
@@ -1359,13 +799,8 @@ impl Ui {
             self.showing = true;
             self.panel.enter(crate::motion::Family::Bloom);
             // Reopened while it was still fading out: on the note, whatever showed before.
-            if self.in_game {
-                self.in_game = false;
-                self.focus = Focus::Note;
-                unsafe {
-                    let _ = KillTimer(Some(self.panel.hwnd), GAME_TIMER);
-                    let _ = ShowWindow(self.note, SW_SHOWNA);
-                }
+            if self.role.is_some() {
+                self.leave_game();
             }
             self.place();
             if !offscreen {
@@ -1390,9 +825,8 @@ impl Ui {
                 }
             }
         }
-        let l = self.layout();
-        self.h = l.h;
-        let (w, h) = (self.px(W), self.px(l.h));
+        self.h = self.face().scene.h;
+        let (w, h) = (self.px(W), self.px(self.h));
         let (x, y) = if offscreen {
             glass::offscreen_origin()
         } else {
@@ -1451,8 +885,19 @@ impl Ui {
                 let _ = SetTimer(Some(self.panel.hwnd), NAG_TIMER, every, None);
             }
         }
-        self.focus = Focus::Note;
+        self.focus = None;
         self.paint();
+    }
+
+    /// While the evening is due, the prompt comes back to the front every few minutes.
+    fn nag_while_due(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.panel.hwnd), NAG_TIMER);
+            if self.mode == Mode::Due {
+                let every = schedule().nag.num_milliseconds().clamp(60_000, u32::MAX as i64) as u32;
+                SetTimer(Some(self.panel.hwnd), NAG_TIMER, every, None);
+            }
+        }
     }
 
     fn dismiss(&mut self) {
@@ -1463,12 +908,7 @@ impl Ui {
             self.freeze_note();
         }
         self.showing = false;
-        if self.editing.take().is_some() {
-            unsafe {
-                let _ = DestroyCaret();
-            }
-        }
-        // A game on screen stops its clock and fades out as it is; the next prompt opens on the note.
+        // A drill on screen stops its clock and fades out as it is.
         if let Some(g) = &mut self.game {
             g.pause();
         }
@@ -1490,7 +930,7 @@ impl Ui {
         ((lparam.0 & 0xFFFF) as i16 as f32 / k, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / k)
     }
 
-    /// Hand an input to the game and do what comes of it.
+    /// Hand an input to the drill and do what comes of it.
     fn game_input(&mut self, f: impl FnOnce(&mut Session) -> Outcome) {
         let Some(outcome) = self.game.as_mut().map(f) else { return };
         match outcome {
@@ -1498,6 +938,7 @@ impl Ui {
             Outcome::Redraw => self.paint(),
             // Another page, perhaps of another height.
             Outcome::Resize => self.place(),
+            Outcome::Back | Outcome::Dismiss if self.role == Some(Role::Flow) => app::on_main(drill_over),
             Outcome::Back => self.close_game(),
             Outcome::Dismiss => app::on_main(escape),
         }
@@ -1506,7 +947,7 @@ impl Ui {
 
     /// Set the game's clock to what the game needs now: the frame pace while a card glides, else ten a second.
     fn pace_game(&mut self) {
-        if !(self.showing && self.in_game) {
+        if !(self.showing && self.role.is_some()) {
             return;
         }
         let fast = self.game.as_ref().is_some_and(Session::animating);
@@ -1590,19 +1031,20 @@ impl Ui {
     }
 
     fn handle(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-        if self.in_game && let Some(done) = self.handle_game(msg, wparam, lparam) {
+        if self.role.is_some() && let Some(done) = self.handle_game(msg, wparam, lparam) {
             return Some(done);
         }
+        let point = |l: LPARAM, scale: f32| ((l.0 & 0xFFFF) as i16 as f32 / scale, ((l.0 >> 16) & 0xFFFF) as i16 as f32 / scale);
         match msg {
             WM_PAINT => {
                 self.paint();
                 Some(LRESULT(0))
             }
-            // Over the card or its link: what is under the pointer lights up.
+            // Over the face: what is under the pointer lights up.
             WM_MOUSEMOVE => {
                 self.track_leave();
-                let (x, y) = ((lparam.0 & 0xFFFF) as i16 as f32 / self.scale, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale);
-                let over = picker_at(x, y);
+                let (x, y) = point(lparam, self.scale);
+                let over = self.face().scene.action_at(x, y);
                 if over != self.hover {
                     self.hover = over;
                     self.paint();
@@ -1627,8 +1069,8 @@ impl Ui {
                 Some(LRESULT(0))
             }
             WM_SETFOCUS => {
-                // Activated with the note as the last focus: give it back.
-                if self.focus == Focus::Note {
+                // Activated with the note as the last focus: give it back (never while a drill hides it).
+                if self.focus.is_none() && self.role.is_none() {
                     let note = self.note.0 as isize;
                     app::on_main(move || unsafe {
                         let _ = SetFocus(Some(HWND(note as _)));
@@ -1638,11 +1080,7 @@ impl Ui {
                 None
             }
             WM_KILLFOCUS => {
-                if self.editing.is_some() {
-                    self.finish_edit(true, false);
-                } else {
-                    self.paint();
-                }
+                self.paint();
                 None
             }
             WM_ACTIVATE => {
@@ -1662,46 +1100,11 @@ impl Ui {
                 }
                 Some(LRESULT(0))
             }
-            WM_CHAR => {
-                let u = wparam.0 as u16;
-                if self.editing.is_some() {
-                    let text = if (0xD800..0xDC00).contains(&u) {
-                        self.high = Some(u);
-                        None
-                    } else if (0xDC00..0xE000).contains(&u) {
-                        self.high.take().and_then(|h| String::from_utf16(&[h, u]).ok())
-                    } else {
-                        char::from_u32(u as u32).map(String::from)
-                    };
-                    if let Some(t) = text.filter(|t| !t.chars().any(char::is_control)) {
-                        self.name.insert(&t);
-                        self.caret = true;
-                        self.paint();
-                    }
-                }
-                Some(LRESULT(0))
-            }
+            WM_CHAR => Some(LRESULT(0)),
             WM_LBUTTONUP => {
-                let (x, y) = ((lparam.0 & 0xFFFF) as i16 as f32 / self.scale, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale);
-                let hit = self.hit(x, y);
-                if self.editing.is_some() && hit != Some(Hit::Name) {
-                    self.finish_edit(true, false);
-                }
-                match hit {
-                    Some(Hit::Rating(i)) => self.choose(i),
-                    Some(Hit::Game(g)) => self.open_game(g),
-                    Some(Hit::Habit(i)) => self.toggle(i),
-                    Some(Hit::Add) => self.begin_edit(Edit::Add),
-                    Some(Hit::Dismiss) => app::on_main(escape),
-                    Some(Hit::Save) => app::on_main(save),
-                    Some(Hit::Name) | None => {}
-                }
-                Some(LRESULT(0))
-            }
-            WM_RBUTTONUP => {
-                let (x, y) = ((lparam.0 & 0xFFFF) as i16 as f32 / self.scale, ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.scale);
-                if let Some(Hit::Habit(i)) = self.hit(x, y) {
-                    app::on_main(move || habit_menu(i));
+                let (x, y) = point(lparam, self.scale);
+                if let Some(run) = self.face().scene.action_at(x, y).and_then(|a| self.press(a)) {
+                    app::on_main(run);
                 }
                 Some(LRESULT(0))
             }
@@ -1728,24 +1131,41 @@ impl Ui {
     }
 }
 
-/// Right-click on a habit: Rename… or Remove.
-fn habit_menu(index: usize) {
-    let Some(panel) = with(|u| u.showing.then_some(u.panel.hwnd)).flatten() else { return };
+/// More: Year view, Edit habits (the settings file) and the drills, standing on the button (so it is there for the
+/// keyboard too, wherever the pointer is).
+fn more_menu() {
+    let found = with(|u| {
+        let hit = u.face().scene.hit_of(Action::Note(Press::More)).filter(|_| u.showing)?;
+        let mut at = POINT { x: u.px(hit.x), y: u.px(hit.y - 4.0) };
+        let _ = unsafe { ClientToScreen(u.panel.hwnd, &mut at) };
+        Some((u.panel.hwnd, todays_drill(u.date), at))
+    });
+    let Some((panel, drill, pt)) = found.flatten() else { return };
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(m, MF_STRING, RENAME as usize, w!("Rename\u{2026}"));
-        let _ = AppendMenuW(m, MF_STRING, REMOVE as usize, w!("Remove"));
-        let pt = glass::cursor();
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, None, panel, None);
+        let _ = AppendMenuW(m, MF_STRING, MORE_YEAR as usize, w!("Year view"));
+        let _ = AppendMenuW(m, MF_STRING, MORE_HABITS as usize, w!("Edit habits\u{2026}"));
+        let _ = AppendMenuW(m, MF_STRING, MORE_DRILL as usize, &HSTRING::from(format!("Today's drill: {}", evening::title(drill))));
+        let _ = AppendMenuW(m, MF_STRING, MORE_ALL as usize, w!("All drills"));
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN, pt.x, pt.y, None, panel, None);
         let _ = DestroyMenu(m);
         cmd.0 as u32
     };
     match cmd {
-        RENAME => {
-            with(|u| u.begin_edit(Edit::Rename(index)));
+        // Year view and Edit habits put the prompt away first (as its dismiss button does).
+        MORE_YEAR => {
+            escape();
+            crate::year::show();
         }
-        REMOVE => {
-            with(|u| u.remove_habit(index));
+        MORE_HABITS => {
+            escape();
+            app::open_settings();
+        }
+        MORE_DRILL => {
+            with(|u| u.open_game(todays_drill(u.date), Role::Browse));
+        }
+        MORE_ALL => {
+            with(|u| u.open_game(Place::Drills, Role::Browse));
         }
         _ => {}
     }
@@ -1769,19 +1189,6 @@ fn tab(back: bool) {
     with(|u| u.tab(back));
 }
 
-/// The caret blink in the habit name field; false when it is closed.
-pub fn blink() -> bool {
-    with(|u| {
-        if !u.showing || u.editing.is_none() {
-            return false;
-        }
-        u.caret = !u.caret;
-        u.paint();
-        true
-    })
-    .unwrap_or(false)
-}
-
 /// Every 30 s and on wake: open the prompt when it is due.
 pub fn check() {
     // A `--test` copy asks on its own only after `show_test`, and then only into the test file.
@@ -1795,7 +1202,7 @@ pub fn check() {
     if !SCHED.with(|x| x.borrow().tracker.due(&s, now, false)) {
         return;
     }
-    if (!config::offscreen() && vesper_running()) || done_on(core::day(now)) {
+    if (!config::offscreen() && vesper_running()) || evening_done(core::day(now)) {
         return;
     }
     // Never over a break: the check after it asks.
@@ -1820,11 +1227,16 @@ fn open(mode: Mode) {
             });
         }
     }
+    let day = core::day(core::now());
+    let first = flow().first(todays_drill(day), drill_done(day));
     with(|u| {
         if !u.panel.visible() {
             u.prepare(mode);
         }
         u.present();
+        if let Step::Drill(place) = first {
+            u.open_game(place, Role::Flow);
+        }
     });
 }
 
@@ -1832,7 +1244,7 @@ fn bring_front() {
     if crate::breaks::on_screen() {
         return;
     }
-    let Some((panel, veil, note, focus)) = with(|u| u.showing.then_some((u.panel.hwnd, u.veil, u.note, u.focus))).flatten() else { return };
+    let Some((panel, veil, note, focus)) = with(|u| u.showing.then_some((u.panel.hwnd, u.veil, u.note, u.focus.is_none() && u.role.is_none()))).flatten() else { return };
     unsafe {
         if !veil.is_invalid() {
             let _ = SetWindowPos(veil, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1840,16 +1252,20 @@ fn bring_front() {
         let _ = SetWindowPos(panel, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if !config::offscreen() {
             glass::bring_to_front(panel);
-            if focus == Focus::Note {
+            if focus {
                 let _ = SetFocus(Some(note));
             }
         }
     }
 }
 
-/// Esc and the dismiss button: snooze when due, close until the hour when early, cancel an edit.
+/// Esc and the dismiss text: snooze when due, close until the hour when early, cancel an edit. On a drill that is
+/// a step of the evening, it skips the drill.
 fn escape() {
-    let Some(mode) = with(|u| (u.showing && !u.saving).then_some(u.mode)).flatten() else { return };
+    let Some((mode, role)) = with(|u| (u.showing && !u.saving).then_some((u.mode, u.role))).flatten() else { return };
+    if role == Some(Role::Flow) {
+        return drill_over();
+    }
     let (s, now) = (schedule(), core::now());
     SCHED.with(|x| {
         let mut x = x.borrow_mut();
@@ -1862,25 +1278,43 @@ fn escape() {
     with(|u| u.dismiss());
 }
 
-/// Save on a background thread; on failure the form stays as typed and the day stays pending.
+/// The evening's drill was played to its end or skipped: kept, so it is not dealt again today; then the journal
+/// when it follows, else the popup closes.
+fn drill_over() {
+    let Some((day, played)) = with(|u| (u.date, u.game.as_ref().is_some_and(Session::finished))) else { return };
+    if let Err(e) = games::state::record_evening(&games_store(), day, played) {
+        eprintln!("livae: drill not recorded: {e}");
+    }
+    match flow().after_drill() {
+        Some(Step::Journal) => {
+            with(|u| u.close_game());
+        }
+        _ => {
+            if !flow().asks_journal() {
+                SCHED.with(|s| s.borrow_mut().tracker.saved());
+            }
+            with(|u| u.dismiss());
+        }
+    }
+}
+
+/// Save on a background thread; on failure the form stays as typed and the day stays pending. Save is quiet
+/// (45%) until the entry is complete; a press then only beeps.
 fn save() {
     let keys = keys(&habits());
-    let entry = with(|u| (u.showing && !u.saving && u.editing.is_none()).then(|| u.entry())).flatten();
-    let Some(entry) = entry.filter(|e| e.is_complete(&keys)) else {
-        // Say the first thing still missing instead of only refusing.
-        with(|u| {
-            if let Some(hint) = core::missing(&u.entry(), &keys) {
-                u.set_notice(Notice::Hint, hint);
-            }
-        });
+    let Some(entry) = with(|u| (u.showing && !u.saving && u.role.is_none()).then(|| u.entry())).flatten() else { return };
+    if !entry.is_complete(&keys) {
+        unsafe {
+            let _ = MessageBeep(MB_OK);
+        }
         return;
-    };
+    }
     let now = core::now();
     let snoozes = SCHED.with(|s| s.borrow().tracker.snoozes(now));
     let path = file();
     with(|u| {
         u.saving = true;
-        u.notice = Notice::None;
+        u.error = None;
         u.place();
     });
     std::thread::spawn(move || {
@@ -1897,14 +1331,24 @@ fn saved(result: Result<(), String>) {
                 s.tracker.saved();
                 s.done.clear();
             });
+            let day = core::day(core::now());
+            let next = flow().after_journal(todays_drill(day), drill_done(day));
             let centre = with(|u| {
                 u.saving = false;
                 u.draft.forget();
+                // The evening is written: what follows never snoozes or nags.
+                u.mode = Mode::Edit;
+                u.nag_while_due();
+                if let Some(Step::Drill(place)) = next {
+                    u.open_game(place, Role::Flow);
+                    return None;
+                }
                 let mut r = RECT::default();
                 let _ = unsafe { GetWindowRect(u.panel.hwnd, &mut r) };
                 u.dismiss();
-                POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
-            });
+                Some(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 })
+            })
+            .flatten();
             if let Some(c) = centre {
                 glass::toast("Saved", c);
             }
@@ -1913,7 +1357,8 @@ fn saved(result: Result<(), String>) {
             eprintln!("livae: journal not saved: {e}");
             with(|u| {
                 u.saving = false;
-                u.set_notice(Notice::Error, &e);
+                u.error = Some(e);
+                u.place();
             });
         }
     }
@@ -1924,10 +1369,10 @@ pub fn install() {
     check();
 }
 
-/// Open now. Before the hour it can be closed until then; once today is saved it edits today's entry.
+/// Open now. Before the hour it can be closed until then; once the evening is done it edits today's entry.
 pub fn show() {
     let now = core::now();
-    open(schedule().mode(now, done_on(core::day(now))));
+    open(schedule().mode(now, evening_done(core::day(now))));
 }
 
 /// `--journal [file]`: open with every read and write in `journal-test.md` in the data folder (the fixture folder
@@ -1961,17 +1406,17 @@ pub fn show_test(fixture: Option<PathBuf>) {
     show();
 }
 
-/// `--game <id>` with `--journal`: the test note opens straight on that page.
+/// `--game <id>` with `--journal`: the test popup opens straight on that page, as from More.
 pub fn show_game_test(place: Place) {
     with(|u| {
         if u.showing {
-            u.open_game(place);
+            u.open_game(place, Role::Browse);
         }
     });
 }
 
 /// The snooze still running, for the capsule at the top of the screen: seconds left and whether that is the last
-/// minute. None while the prompt shows, with the capsule turned off, before a snooze, and once today is written.
+/// minute. None while the prompt shows, with the capsule turned off, before a snooze, and once the evening is done.
 pub fn snooze_left() -> Option<(i64, bool)> {
     let j = config::get().journal;
     if !j.enabled || !j.snooze_pill || showing() {
@@ -1980,26 +1425,26 @@ pub fn snooze_left() -> Option<(i64, bool)> {
     // The cheap question first: most seconds of the day nothing is snoozed, and nothing else is looked at.
     let (s, now) = (schedule(), core::now());
     let left = SCHED.with(|x| x.borrow().tracker.countdown(&s, now, false))?;
-    (!vesper_running() && !done_on(core::day(now))).then_some((left, left < 60))
+    (!vesper_running() && !evening_done(core::day(now))).then_some((left, left < 60))
 }
 
-/// A click on the capsule: the snooze is over, the note is back at once.
+/// A click on the capsule: the snooze is over, the prompt is back at once.
 pub fn open_early() {
     SCHED.with(|s| s.borrow_mut().tracker.wake());
     let now = core::now();
-    if !done_on(core::day(now)) {
+    if !evening_done(core::day(now)) {
         open(Mode::Due);
     }
 }
 
-/// Since when today's note has been due and not written (the tray menu's "Journal waits since 20:00"); None while
+/// Since when today's evening has been due and not done (the tray menu's "Journal waits since 20:00"); None while
 /// it is off, early, done, or Vesper still runs.
 pub fn waiting_since() -> Option<core::NaiveTime> {
     if !config::get().journal.enabled {
         return None;
     }
     let now = core::now();
-    let since = schedule().waiting_since(now, done_on(core::day(now)))?;
+    let since = schedule().waiting_since(now, evening_done(core::day(now)))?;
     (!vesper_running()).then_some(since)
 }
 
@@ -2012,7 +1457,7 @@ pub fn status_line() -> String {
         return "Vesper is running".into();
     }
     let now = core::now();
-    let done = done_on(core::day(now));
+    let done = evening_done(core::day(now));
     SCHED.with(|s| s.borrow().tracker.status(&schedule(), now, done))
 }
 
@@ -2034,10 +1479,11 @@ pub fn dump() -> String {
         let _ = writeln!(s, "panel journal");
         let _ = writeln!(s, "file {}", path.display());
         let _ = writeln!(s, "mode {:?}", u.mode);
+        let _ = writeln!(s, "evening {:?} drill {}", flow(), todays_drill(u.date).id());
         let _ = writeln!(s, "window {}", rect(u.panel.hwnd));
         let _ = writeln!(s, "note-box {}", rect(u.note));
         let _ = writeln!(s, "veil {}", rect(u.veil));
-        // The screen copy under the glass: it must hold the panel, and any game's, with the glass's margin.
+        // The screen copy under the glass: it must hold the panel, and any drill's, with the glass's margin.
         if let Some((x, y, w, h)) = u.panel.backdrop.as_ref().and_then(|b| b.area()) {
             let _ = writeln!(s, "glass-copy {x} {y} {w} {h}");
         }
@@ -2045,11 +1491,9 @@ pub fn dump() -> String {
         let _ = writeln!(s, "date {}", core::date_label(u.date));
         let ratings: Vec<String> = DAY_LABELS.iter().enumerate().map(|(i, l)| if u.draft.day == Some(i) { format!("[{l}]") } else { l.to_string() }).collect();
         let _ = writeln!(s, "ratings {}", ratings.join(" "));
-        let _ = writeln!(s, "games {}", if games_on() { "on" } else { "off" });
-        let _ = writeln!(s, "sharp played {} score {:?} calibration {:?}", u.today.played, u.today.score, u.today.calibration);
-        if let Some(g) = u.game.as_ref().filter(|_| u.in_game) {
+        if let Some(g) = u.game.as_ref().filter(|_| u.role.is_some()) {
             let (w, h) = g.size();
-            let _ = writeln!(s, "view game {} {w}x{h} zoom {}", g.place().id(), u.zoom());
+            let _ = writeln!(s, "view game {} {w}x{h} zoom {} {:?}", g.place().id(), u.zoom(), u.role);
             for text in g.scene().texts() {
                 let _ = writeln!(s, "game-text {text}");
             }
@@ -2057,33 +1501,23 @@ pub fn dump() -> String {
             let _ = writeln!(s, "view note");
         }
         if entry.note.is_empty() {
-            let _ = writeln!(s, "note (placeholder) {PLACEHOLDER}");
+            let _ = writeln!(s, "note (placeholder) {}", face::PLACEHOLDER);
         } else {
             let _ = writeln!(s, "note {:?}", entry.note);
         }
-        let _ = writeln!(s, "counter {} / {MIN_CHARS}", entry.note_len());
+        let _ = writeln!(s, "meter {} / {MIN_CHARS}", entry.note_len().min(MIN_CHARS));
         for h in habits() {
-            let answer = match u.answer(&h.key) {
+            let answer = match u.draft.answer(&h.key) {
                 Some(true) => "yes",
                 Some(false) => "no",
                 None => "unanswered",
             };
-            let n = u.streak(&h);
-            let _ = writeln!(s, "habit {}\t{answer}\t{}", h.label, if n >= 2 { format!("{n} days") } else { String::new() });
+            let _ = writeln!(s, "habit {}\t{answer}", h.label);
         }
-        let _ = writeln!(s, "add {}", match u.editing {
-            Some(e) => format!("editing {e:?} {:?}", u.name.text()),
-            None => "+".into(),
-        });
         let _ = writeln!(s, "dismiss {}", u.dismiss_title());
-        let state = if u.saving { "saving" } else if entry.is_complete(&keys(&habits())) { "primary" } else { "outline" };
+        let state = if u.saving { "saving" } else if entry.is_complete(&keys(&habits())) { "ready" } else { "45%" };
         let _ = writeln!(s, "save {state}");
-        let notice = match u.notice {
-            Notice::None => "-".to_string(),
-            Notice::Hint => u.notice_text.clone(),
-            Notice::Error => format!("{ERROR_TEXT} ({})", u.notice_text),
-        };
-        let _ = writeln!(s, "notice {notice}");
+        let _ = writeln!(s, "error {}", u.error.as_deref().map_or("-".to_string(), |e| format!("{} ({e})", face::ERROR_TEXT)));
         let _ = writeln!(s, "keyboard {:?}", u.focus);
         let _ = writeln!(s, "status {status}");
         s

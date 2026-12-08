@@ -20,7 +20,9 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSNotification, NSObject, NS
 
 use crate::config;
 use crate::glass::Glass;
+use livae_core::evening;
 use livae_core::icons::Icon;
+use livae_core::settings::{DrillMode, EveningFlow};
 use livae_core::tokens;
 
 const W: f64 = 720.0;
@@ -78,6 +80,14 @@ struct Ui {
     history_count: Retained<NSTextField>,
     breaks_status: Retained<NSTextField>,
     journal_status: Retained<NSTextField>,
+    /// The habits' names under their row, and the menus that rename and remove one.
+    habits_help: Retained<NSTextField>,
+    rename: Retained<NSPopUpButton>,
+    remove: Retained<NSPopUpButton>,
+    /// The evening's order, the drills it deals from, and how it picks one.
+    evening: Retained<NSPopUpButton>,
+    pool: Retained<NSPopUpButton>,
+    pick: Retained<NSPopUpButton>,
     private_allow: Retained<NSButton>,
     login: Retained<NSSwitch>,
     updates: Retained<NSSwitch>,
@@ -284,6 +294,80 @@ define_class!(
             }
         }
 
+        #[unsafe(method(addHabit:))]
+        fn add_habit(&self, _s: Option<&AnyObject>) {
+            let Some(name) = ask_habit("New habit", "Add", "", None) else { return };
+            config::update(|s| s.journal.habits.push(config::Habit { label: name.clone(), key: name }));
+            refresh();
+        }
+
+        /// A habit's new name. Its line name in the journal stays, so past days keep counting.
+        #[unsafe(method(renameHabit:))]
+        fn rename_habit(&self, sender: Option<&AnyObject>) {
+            let Some(i) = picked(sender) else { return };
+            let Some(h) = config::get().journal.habits.get(i).cloned() else { return };
+            let Some(name) = ask_habit(&format!("Rename \u{201c}{}\u{201d}", h.label), "Rename", &h.label, Some(i)) else { return };
+            config::update(|s| {
+                if let Some(h) = s.journal.habits.get_mut(i) {
+                    h.label = name;
+                }
+            });
+            refresh();
+        }
+
+        /// Hidden from new days only: past entries keep their lines.
+        #[unsafe(method(removeHabit:))]
+        fn remove_habit(&self, sender: Option<&AnyObject>) {
+            let Some(i) = picked(sender) else { return };
+            let Some(h) = config::get().journal.habits.get(i).cloned() else { return };
+            let mtm = MainThreadMarker::new().unwrap();
+            let alert = NSAlert::new(mtm);
+            alert.setMessageText(&NSString::from_str(&format!("Remove \u{201c}{}\u{201d}?", h.label)));
+            alert.setInformativeText(ns_string!("New days stop asking for it. Past days keep their answers."));
+            alert.addButtonWithTitle(ns_string!("Remove"));
+            alert.addButtonWithTitle(ns_string!("Cancel"));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                config::update(|s| s.journal.habits.retain(|x| x.key != h.key));
+                crate::journal::habit_removed(&h.key);
+                refresh();
+            }
+        }
+
+        #[unsafe(method(eveningChanged:))]
+        fn evening_changed(&self, sender: Option<&AnyObject>) {
+            if let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) {
+                let i = p.indexOfSelectedItem().clamp(0, EveningFlow::ALL.len() as isize - 1) as usize;
+                config::update(|s| s.journal.evening = EveningFlow::ALL[i]);
+                refresh();
+            }
+        }
+
+        /// A tick in the pool's menu: the drill joins the pool or leaves it.
+        #[unsafe(method(poolPicked:))]
+        fn pool_picked(&self, sender: Option<&AnyObject>) {
+            let Some(i) = picked(sender) else { return };
+            if let Some(&place) = evening::DRILLS.get(i) {
+                config::update(|s| s.journal.drills.toggle(place));
+            }
+            refresh();
+        }
+
+        /// "Random from the pool", or always one drill.
+        #[unsafe(method(pickChanged:))]
+        fn pick_changed(&self, sender: Option<&AnyObject>) {
+            let Some(p) = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>()) else { return };
+            let i = p.indexOfSelectedItem();
+            let drill = usize::try_from(i - 1).ok().and_then(|i| evening::DRILLS.get(i));
+            config::update(|s| match drill {
+                Some(place) => {
+                    s.journal.drills.mode = DrillMode::Pick;
+                    s.journal.drills.pick = place.id().to_string();
+                }
+                None => s.journal.drills.mode = DrillMode::Random,
+            });
+            refresh();
+        }
+
         #[unsafe(method(clearHistory:))]
         fn clear_history(&self, _s: Option<&AnyObject>) {
             let mtm = MainThreadMarker::new().unwrap();
@@ -461,6 +545,50 @@ define_class!(
         }
     }
 );
+
+/// The tag of the item picked in a pull-down (the habit or drill it stands for).
+fn picked(sender: Option<&AnyObject>) -> Option<usize> {
+    let p = sender.and_then(|s| s.downcast_ref::<NSPopUpButton>())?;
+    usize::try_from(p.selectedItem()?.tag()).ok()
+}
+
+/// Ask for a habit's name until the file can hold it and no other habit has it; None when cancelled.
+fn ask_habit(title: &str, confirm: &str, value: &str, renaming: Option<usize>) -> Option<String> {
+    let mtm = MainThreadMarker::new().unwrap();
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(ns_string!("A Yes or No the journal asks every evening."));
+    alert.addButtonWithTitle(&NSString::from_str(confirm));
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0)));
+    field.setStringValue(&NSString::from_str(value));
+    alert.setAccessoryView(Some(&field));
+    alert.window().setInitialFirstResponder(Some(&field));
+    loop {
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return None;
+        }
+        let typed = field.stringValue().to_string();
+        match livae_core::journal::habit_name_for(&typed, &config::get().journal.habits, renaming) {
+            Some(name) => return Some(name),
+            None => objc2_app_kit::NSBeep(),
+        }
+    }
+}
+
+/// A pull-down's items: its title first (what the closed button shows), then one per name, tagged by index.
+fn fill_pulldown(menu: &NSPopUpButton, title: &str, names: &[String], ticked: impl Fn(usize) -> bool) {
+    menu.removeAllItems();
+    menu.addItemWithTitle(&NSString::from_str(title));
+    for (i, n) in names.iter().enumerate() {
+        menu.addItemWithTitle(&NSString::from_str(n));
+        if let Some(item) = menu.lastItem() {
+            item.setTag(i as isize);
+            item.setState(if ticked(i) { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+    }
+    menu.setEnabled(!names.is_empty());
+}
 
 fn rgb(c: [u8; 3]) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0, 1.0)
@@ -667,6 +795,31 @@ pub fn refresh() {
             "One short note each evening".to_string()
         };
         journal_status.setStringValue(&NSString::from_str(&journal_line));
+        if let Some(ui) = u.borrow().as_ref() {
+            let names: Vec<String> = s.journal.habits.iter().map(|h| h.label.clone()).collect();
+            ui.habits_help.setStringValue(&NSString::from_str(&if names.is_empty() { "None yet: the journal asks only for the day and a note".to_string() } else { names.join(", ") }));
+            fill_pulldown(&ui.rename, "Rename", &names, |_| false);
+            fill_pulldown(&ui.remove, "Remove", &names, |_| false);
+            let at = EveningFlow::ALL.iter().position(|f| *f == s.journal.evening).unwrap_or(1);
+            ui.evening.selectItemAtIndex(at as isize);
+            let drills: Vec<String> = evening::DRILLS.iter().map(|d| evening::title(*d).to_string()).collect();
+            let pool = s.journal.drills.places();
+            let title = match pool.as_slice() {
+                [] => "Daily Sharp only".to_string(),
+                [one] => evening::title(*one).to_string(),
+                many => format!("{} drills", many.len()),
+            };
+            fill_pulldown(&ui.pool, &title, &drills, |i| pool.contains(&evening::DRILLS[i]));
+            let picked = match s.journal.drills.mode {
+                DrillMode::Random => 0,
+                DrillMode::Pick => evening::DRILLS.iter().position(|d| d.id() == s.journal.drills.pick).map_or(1, |i| i + 1),
+            };
+            ui.pick.selectItemAtIndex(picked as isize);
+            // The journal alone deals no drill, and one picked drill needs no pool.
+            let deals = s.journal.evening != EveningFlow::JournalOnly;
+            ui.pool.setEnabled(deals && s.journal.drills.mode == DrillMode::Random);
+            ui.pick.setEnabled(deals);
+        }
         // App names for the ignored bundle ids; an id with no installed app shows as itself.
         let names: Vec<String> = s
             .ignore_apps
@@ -1051,6 +1204,21 @@ fn build(mtm: MainThreadMarker) {
     p.group();
     let at = popup(JOURNAL_AT.iter().map(|t| t.to_string()).collect(), JOURNAL_AT.iter().position(|&t| t == s.journal.at).unwrap_or(2), sel!(journalAtChanged:));
     p.row("Ask at", &[(&at, VALUE_W, CONTROL_H)], None);
+    let add_habit = button("Add…", sel!(addHabit:));
+    let rename = pulldown(sel!(renameHabit:));
+    let remove = pulldown(sel!(removeHabit:));
+    let habits_help = help();
+    p.row("Habits", &[(&remove, BUTTON_W, CONTROL_H), (&rename, BUTTON_W, CONTROL_H), (&add_habit, BUTTON_W, CONTROL_H)], Some(&habits_help));
+    p.group();
+    // One thing at a time: the journal, today's drill, or one after the other.
+    let evening_menu = popup(EveningFlow::ALL.iter().map(|f| f.label().to_string()).collect(), 1, sel!(eveningChanged:));
+    p.row("Evening", &[(&evening_menu, VALUE_W, CONTROL_H)], None);
+    let pool = pulldown(sel!(poolPicked:));
+    p.row("Drill pool", &[(&pool, VALUE_W, CONTROL_H)], None);
+    let mut picks = vec!["Random from the pool".to_string()];
+    picks.extend(evening::DRILLS.iter().map(|d| evening::title(*d).to_string()));
+    let pick = popup(picks, 0, sel!(pickChanged:));
+    p.row("Today's drill", &[(&pick, VALUE_W, CONTROL_H)], None);
     views.push(v);
 
     // Sound: the devices kept in use, and the equaliser.
@@ -1134,7 +1302,7 @@ fn build(mtm: MainThreadMarker) {
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
             window, glass, launcher, clipboard, folders, home_only: reset, ignored, ignore_reset, history_count,
-            breaks_status, journal_status, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
+            breaks_status, journal_status, habits_help, rename, remove, evening: evening_menu, pool, pick, private_allow, login, updates, update, update_status, expansion, paste_access, paste_status, expansion_access, expansion_status, eq_access, eq_status, outputs_help, outputs, inputs, eq,
             panes: views.into_iter().zip(buttons).collect(), selection, _target: target, _monitor: monitor,
         })
     });

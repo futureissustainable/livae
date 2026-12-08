@@ -86,7 +86,11 @@ pub const HEADER: &str = "# Livae settings. Save the file and Livae applies it w
 # [windows]: liquid_glass = true draws Liquid Glass (refraction, as on the Mac); false keeps the frosted glass.\n\
 # [breaks]: break reminders, off until enabled (minutes, seconds; strict breaks cannot be skipped).\n\
 # [journal]: the evening note; at = \"HH:MM\", file = the Markdown file it is written to (\"~\" is your user folder).\n\
-#   games = false hides the daily games in the note; snooze_pill = false hides the countdown capsule after a snooze.\n\n";
+#   [[journal.habits]]: label and key, one table per daily Yes/No (add, rename the label, or delete the table; key is\n\
+#   its line name in the journal, so keep it when renaming). snooze_pill = false hides the countdown capsule after a snooze.\n\
+#   evening: \"journal-only\", \"journal-then-game\" (Save moves on to today's drill), \"game-then-journal\" or \"game-only\".\n\
+# [journal.drills]: pool = the drills today's is dealt from: sharp, flaw, dial, verdict, digits, groups, lexis, pulse,\n\
+#   chrono, trivia. mode = \"random\" (one of the pool each day, none twice before the pool is used up) or \"pick\" (always pick = \"id\").\n\n";
 
 struct Current {
     settings: Settings,

@@ -15,7 +15,7 @@ mod flaw;
 mod groups;
 mod lexis;
 pub mod metrics;
-mod picker;
+pub mod note;
 mod pulse;
 mod run;
 mod score;
@@ -33,8 +33,6 @@ use super::GameId;
 use crate::icons::Icon;
 use crate::journal::DAY_COLORS;
 use crate::tokens::{self, color::dark};
-
-pub use picker::{picker, picker_step, PICKER_HEIGHT};
 
 /// A game panel's width; its height is the scene's.
 pub const W: f32 = 560.0;
@@ -229,6 +227,8 @@ pub enum Action {
     Lock,
     Truth,
     Answer(usize),
+    /// The evening journal's own face (`note`).
+    Note(note::Press),
 }
 
 /// A place that can be pressed; later ones lie on top.
@@ -410,10 +410,26 @@ pub enum Outcome {
     Redraw,
     /// Another page shows, and its panel may have another size: place it again, then draw.
     Resize,
-    /// Leave the game: show the evening note.
+    /// Leave the game: the way on (`Exits::done`, `Exits::skip`, "<" and Esc at the top).
     Back,
-    /// Do what the note's own dismiss button does (snooze, close until the hour, cancel).
+    /// The footer's left button (`Exits::dismiss`): snooze, or skip the drill.
     Dismiss,
+}
+
+/// The footer's words for leaving, set by the app: the left button (`dismiss`: "Snooze 15m", "Skip"), the right one
+/// on a page with nothing left to play (`done`: "Back to note", "Done"), and the right one while a game waits to be
+/// played (`skip`: "Skip to note"; None shows none, as when the left one already skips).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Exits {
+    pub dismiss: String,
+    pub done: String,
+    pub skip: Option<String>,
+}
+
+impl Default for Exits {
+    fn default() -> Self {
+        Self { dismiss: "Snooze 15m".into(), done: "Back to note".into(), skip: Some("Skip to note".into()) }
+    }
 }
 
 /// The line under a game's content that fades in and out: "One away", "Not in the word list".
@@ -458,8 +474,8 @@ pub struct Session {
     store: Option<PathBuf>,
     /// Time played, stopped once the game is finished.
     elapsed_ms: u64,
-    /// The footer's left button ("Snooze 15m", "Close").
-    dismiss: String,
+    /// The footer's ways out.
+    exits: Exits,
     /// The control under the pointer, and the one a press went down on.
     hover: Option<Action>,
     pressed: Option<Action>,
@@ -489,7 +505,7 @@ impl Session {
             log: store.as_deref().map(GamesState::load).unwrap_or_default(),
             store,
             elapsed_ms: 0,
-            dismiss: "Snooze 15m".to_string(),
+            exits: Exits::default(),
             hover: None,
             pressed: None,
             dragging: false,
@@ -539,9 +555,9 @@ impl Session {
         !matches!(self.game, Game::Score | Game::Drills) && !self.finished()
     }
 
-    /// The footer's left button, as the note's own dismiss button reads now.
-    pub fn set_dismiss(&mut self, label: &str) {
-        self.dismiss = label.to_string();
+    /// The footer's ways out, as the popup's step needs them now.
+    pub fn set_exits(&mut self, exits: Exits) {
+        self.exits = exits;
     }
 
     pub fn place(&self) -> Place {
@@ -646,27 +662,27 @@ impl Session {
     }
 
     /// The footer's right button: skip while playing, the next step of a round game, the way on once finished.
-    fn proceed(&self) -> (&'static str, bool) {
-        match &self.game {
-            Game::Score => ("Back to note", true),
-            Game::Drills => ("Back to note", false),
+    fn proceed(&self) -> Option<(&str, bool)> {
+        Some(match &self.game {
+            Game::Score => (self.exits.done.as_str(), true),
+            Game::Drills => (self.exits.done.as_str(), false),
             Game::Run(run) if run.finished() => (if run.is_daily() { "See today" } else { "Finish" }, true),
             Game::Run(run) if run.answered() => ("Next", true),
             _ if self.finished() => ("Continue", true),
             Game::Trivia(g) if g.picked().is_some() => ("Next question", true),
-            _ => ("Skip to note", false),
-        }
+            _ => (self.exits.skip.as_deref()?, false),
+        })
     }
 
     fn footer(&self, s: &mut Scene) {
         let y = self.height() - BOTTOM - BUTTON_H;
         let (left, action) = match self.game {
             Game::Score => ("All drills", Action::Open(Place::Drills)),
-            _ => (self.dismiss.as_str(), Action::Dismiss),
+            _ => (self.exits.dismiss.as_str(), Action::Dismiss),
         };
         let w = self.button_width(left);
         self.quiet_button(s, PAD, y, w, BUTTON_H, left, action, true);
-        let (title, primary) = self.proceed();
+        let Some((title, primary)) = self.proceed() else { return };
         let w = self.button_width(title);
         if primary {
             self.primary_button(s, W - PAD - w, y, w, BUTTON_H, title, Action::Proceed, true);
@@ -927,7 +943,7 @@ impl Session {
 
     /// Enter, where a game has nothing of its own for it: the footer's primary button once there is one.
     fn enter_proceeds(&mut self) -> Outcome {
-        if self.proceed().1 { self.go_on() } else { Outcome::None }
+        if self.proceed().is_some_and(|p| p.1) { self.go_on() } else { Outcome::None }
     }
 
     /// Something is gliding to its place: the clock should come every frame until it has (about 60 times a second

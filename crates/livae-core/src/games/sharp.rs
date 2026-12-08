@@ -2,7 +2,6 @@
 //! This is also where confidence is paid and counted: what "80% sure" stakes, and how often it was right.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use chrono::{NaiveDate, TimeDelta};
 
@@ -296,14 +295,6 @@ impl Tally {
     }
 }
 
-/// How far what was said lies from what happened, over the staked rounds: 100 when "80% sure" is right 80% of the
-/// time, and so on for each. None before `ENOUGH` rounds.
-fn calibration(said: [Tally; 3]) -> Option<u32> {
-    let n: u32 = said.iter().map(|t| t.n).sum();
-    let gap: f32 = said.iter().zip(SURE).map(|(t, s)| (t.right as f32 * 100.0 - t.n as f32 * s as f32).abs()).sum();
-    (n >= ENOUGH).then(|| (100.0 - gap / n as f32).round() as u32)
-}
-
 impl GamesState {
     /// The answered rounds of `date`'s Daily Sharp, in their order.
     pub fn today(&self, date: NaiveDate) -> Vec<&Round> {
@@ -325,11 +316,7 @@ impl GamesState {
 
     /// For each confidence, how many rounds of the last 90 days were staked on it and how many of those were right.
     pub fn said(&self, game: Option<GameId>, date: NaiveDate) -> [Tally; 3] {
-        self.said_in(game, date, 90)
-    }
-
-    fn said_in(&self, game: Option<GameId>, until: NaiveDate, days: i64) -> [Tally; 3] {
-        SURE.map(|s| Tally::of(self.span(game, until, days).filter(|r| r.sure == Some(s))))
+        SURE.map(|s| Tally::of(self.span(game, date, 90).filter(|r| r.sure == Some(s))))
     }
 
     /// How a drill's last 90 days went.
@@ -348,28 +335,6 @@ impl GamesState {
 
 fn weeks(date: NaiveDate, f: impl Fn(NaiveDate) -> Option<f32>) -> [Option<f32>; WEEKS] {
     std::array::from_fn(|i| f(date - TimeDelta::days(7 * (WEEKS - 1 - i) as i64)))
-}
-
-/// What the evening note's card shows.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Card {
-    /// Rounds answered today, and the score once all are.
-    pub played: usize,
-    pub score: Option<i32>,
-    /// Calibration now (0 to 100) and as it stood at the end of each week, each over the four weeks before.
-    pub calibration: Option<u32>,
-    pub trend: [Option<f32>; WEEKS],
-}
-
-impl Card {
-    pub fn load(path: &Path, date: NaiveDate) -> Self {
-        Self::of(&GamesState::load(path), date)
-    }
-
-    pub fn of(log: &GamesState, date: NaiveDate) -> Self {
-        let at = |end| calibration(log.said_in(None, end, 28));
-        Self { played: log.today(date).len(), score: log.score(date), calibration: at(date), trend: weeks(date, |end| at(end).map(|c| c as f32)) }
-    }
 }
 
 #[cfg(test)]
@@ -469,13 +434,12 @@ mod tests {
     }
 
     #[test]
-    fn calibration_compares_what_was_said_with_what_happened() {
+    fn what_was_said_is_tallied_against_what_happened() {
         let mut log = GamesState::default();
         // 80% sure ten times, right seven times; 95% sure five times, always right; 50% sure twice, once right.
         for i in 0..10 {
             log.add(round(day(-i), GameId::Flaw, Some(80), i < 7, 0, false));
         }
-        assert_eq!(Card::of(&log, day(0)).calibration, Some(90));
         for i in 0..5 {
             log.add(round(day(-i), GameId::Dial, Some(95), true, 0, false));
         }
@@ -486,13 +450,6 @@ mod tests {
         assert_eq!(said, [Tally { n: 2, right: 1 }, Tally { n: 10, right: 7 }, Tally { n: 5, right: 5 }]);
         assert_eq!(said.map(Tally::percent), [None, Some(70), Some(100)]);
         assert_eq!(log.said(Some(GameId::Flaw), day(0)), [Tally::default(), Tally { n: 10, right: 7 }, Tally::default()]);
-        // The gap: 10 points over ten rounds, 5 over five, 0 over two.
-        assert_eq!(calibration(said), Some(93));
-        // Nine staked rounds say nothing yet, nor do ones older than four weeks.
-        assert_eq!(Card::of(&log, day(-20)).calibration, None);
-        assert_eq!(Card::of(&log, day(28)).calibration, None);
-        let trend = Card::of(&log, day(7)).trend;
-        assert_eq!((trend[WEEKS - 1], trend[WEEKS - 2], trend[0]), (Some(93.0), Some(93.0), None));
     }
 
     #[test]

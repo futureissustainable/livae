@@ -102,19 +102,6 @@ impl Entry {
     }
 }
 
-/// The first thing Save still needs, as the line under the note says it.
-pub fn missing<K: AsRef<str>>(e: &Entry, keys: &[K]) -> Option<&'static str> {
-    if e.day.is_none() {
-        Some("Pick how your day was")
-    } else if keys.iter().any(|k| e.habit(k.as_ref()).is_none()) {
-        Some("Answer every habit")
-    } else if e.note_len() < MIN_CHARS {
-        Some("Write at least 90 characters")
-    } else {
-        None
-    }
-}
-
 /// Line names the file already uses for something else.
 const RESERVED: [&str; 2] = ["Day", "Exercise notes"];
 
@@ -194,10 +181,6 @@ impl Draft {
         }
     }
 
-    pub fn add_habit(&mut self, key: &str) {
-        self.answers.push((key.to_string(), None));
-    }
-
     /// A habit removed from the settings: its answer goes, unless the entry being edited already holds it.
     pub fn remove_habit(&mut self, key: &str) {
         if self.base.habits.iter().all(|(k, _)| k != key) {
@@ -225,15 +208,6 @@ impl Draft {
 /// A press on a habit: unanswered → Yes → No → Yes.
 pub fn toggled(answer: Option<bool>) -> Option<bool> {
     Some(answer != Some(true))
-}
-
-/// A habit's streak shown while editing: the run up to yesterday, plus today when Yes, ended by No.
-pub fn streak_with(before: u32, today: Option<bool>) -> u32 {
-    match today {
-        Some(true) => before + 1,
-        Some(false) => 0,
-        None => before,
-    }
 }
 
 /// Whether a day has an entry, read again only when the file or the day changed.
@@ -387,12 +361,6 @@ fn run_before(all: &BTreeMap<NaiveDate, Entry>, key: &str, today: NaiveDate) -> 
     n
 }
 
-/// Each habit's run of Yes days ending yesterday, whatever today says: the editor adds today's answer live.
-pub fn streaks_before<K: AsRef<str>>(path: &Path, habits: &[K], today: NaiveDate) -> Vec<(String, u32)> {
-    let all = by_date(path);
-    habits.iter().map(|k| (k.as_ref().to_string(), run_before(&all, k.as_ref(), today))).collect()
-}
-
 /// Each habit's current streak: through today when today is Yes; still alive up to yesterday while today is
 /// unanswered; 0 once today is No. Unreadable files count as no history.
 pub fn streaks<K: AsRef<str>>(path: &Path, habits: &[K], today: NaiveDate) -> Vec<(String, u32)> {
@@ -504,6 +472,17 @@ pub enum Mode {
     Early,
     /// Today is done: today's entry, prefilled; dismissing cancels.
     Edit,
+}
+
+impl Mode {
+    /// The dismiss button's words: "Snooze 15 min", "Close", "Cancel".
+    pub fn dismiss_label(self, snooze_min: u32) -> String {
+        match self {
+            Mode::Due => format!("Snooze {} min", snooze_min.max(1)),
+            Mode::Early => "Close".into(),
+            Mode::Edit => "Cancel".into(),
+        }
+    }
 }
 
 impl Schedule {
@@ -722,7 +701,7 @@ mod tests {
         let mut d = Draft::default();
         assert_eq!(d.prepare(Some(saved), at(1, 9, 0).date(), &["Read", "Walk"]), Some("n".to_string()));
         assert_eq!((d.answer("Read"), d.answer("Walk"), d.day), (Some(true), None, Some(3)));
-        d.add_habit("Swim");
+        d.set("Swim", true);
         d.remove_habit("Swim");
         d.remove_habit("Read");
         assert_eq!(d.answers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Read", "Walk"]);
@@ -894,7 +873,6 @@ mod tests {
         // Today Yes extends it; today No ends it.
         write(30, Some(true), Some(false));
         assert_eq!(streaks(&p, &keys, day(30)), vec![(EXERCISE.into(), 4), ("Read".into(), 0), ("Never".into(), 0)]);
-        assert_eq!(streaks_before(&p, &keys, day(30)), vec![(EXERCISE.into(), 3), ("Read".into(), 1), ("Never".into(), 0)]);
         // Unanswered today keeps yesterday's run; a missed yesterday breaks it.
         write(31, None, None);
         assert_eq!(streaks(&p, &[EXERCISE], day(31)), vec![(EXERCISE.into(), 4)]);
@@ -1088,6 +1066,7 @@ mod tests {
         assert_eq!(s.mode(at(31, 21, 29), false), Mode::Early);
         assert_eq!(s.mode(at(31, 21, 30), false), Mode::Due);
         assert_eq!(s.mode(at(31, 9, 0), true), Mode::Edit);
+        assert_eq!([Mode::Due.dismiss_label(0), Mode::Early.dismiss_label(15), Mode::Edit.dismiss_label(15)], ["Snooze 1 min", "Close", "Cancel"]);
         assert_eq!(s.waiting_since(at(31, 21, 29), false), None);
         assert_eq!(s.waiting_since(at(31, 23, 0), false), Some(s.at));
         assert_eq!(s.waiting_since(at(31, 23, 0), true), None);
@@ -1099,27 +1078,15 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_says_what_save_needs_and_checks_habit_names() {
-        let keys = [EXERCISE, DISTANCING];
-        let mut e = Entry::default();
-        assert_eq!(missing(&e, &keys), Some("Pick how your day was"));
-        e.day = Some(2);
-        assert_eq!(missing(&e, &keys), Some("Answer every habit"));
-        e.set_habit(EXERCISE, Some(false));
-        e.set_habit(DISTANCING, Some(true));
-        assert_eq!(missing(&e, &keys), Some("Write at least 90 characters"));
-        e.note = "x".repeat(90);
-        assert_eq!(missing(&e, &keys), None);
-
+    fn habit_names_fit_the_file_and_a_press_cycles() {
         // Names become "Name: Yes" lines: no colon, no line the file uses for something else, no repeats.
         assert_eq!(habit_name("  Read 20 pages ", &["Worked out"]), Some("Read 20 pages".into()));
         for bad in ["", "  ", "Sleep: 8 h", "day", "Exercise notes", "worked OUT"] {
             assert_eq!(habit_name(bad, &["Worked out"]), None, "{bad:?}");
         }
 
-        // A press cycles unanswered → Yes → No → Yes; the shown streak follows today's answer.
+        // A press cycles unanswered → Yes → No → Yes.
         assert_eq!((toggled(None), toggled(Some(true)), toggled(Some(false))), (Some(true), Some(false), Some(true)));
-        assert_eq!((streak_with(4, Some(true)), streak_with(4, Some(false)), streak_with(4, None)), (5, 0, 4));
     }
 
     #[test]

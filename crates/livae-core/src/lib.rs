@@ -6,6 +6,7 @@ pub mod clip;
 pub mod commands;
 pub mod currency;
 pub mod eq;
+pub mod evening;
 pub mod field;
 pub mod files;
 pub mod games;

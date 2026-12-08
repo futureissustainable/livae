@@ -2,7 +2,7 @@ use super::*;
 use crate::games::dial::Dial;
 use crate::games::digits::Digits;
 use crate::games::flaw::Flaw;
-use crate::games::sharp::{self, Card, Drill, ROUNDS};
+use crate::games::sharp::{self, Drill, ROUNDS};
 use crate::games::state::Round;
 use crate::games::verdict::{Reason, Verdict};
 use crate::games::{lexis, pulse, timeline, Rng};
@@ -424,30 +424,111 @@ fn all_drills_lead_to_each_game_and_back() {
 }
 
 #[test]
-fn the_note_shows_one_card_and_a_quiet_link() {
-    let mut today = Card::default();
-    let scene = picker(640.0, &today, None, None);
-    check(&scene, "card");
-    assert_eq!((scene.w, scene.h), (640.0, 104.0));
-    assert_eq!(scene.texts(), ["Today's game", "All drills", "Daily Sharp", "3 rounds, 3 min"]);
-    assert_eq!(scene.hits.iter().map(|h| h.action).collect::<Vec<_>>(), [Action::Open(Place::Drills), Action::Open(Place::Sharp)]);
-    assert_eq!((scene.action_at(320.0, 60.0), scene.action_at(630.0, 10.0), scene.action_at(20.0, 10.0)), (Some(Action::Open(Place::Sharp)), Some(Action::Open(Place::Drills)), None));
-    today.played = 2;
-    assert!(picker(640.0, &today, None, None).texts().contains(&"2 of 3 rounds played"));
-    // Played: the check, the score, and how true the confidence has been.
-    let today = Card::of(&practised(day(3)), day(3));
-    let scene = picker(640.0, &today, Some(Place::Sharp), Some(Place::Sharp));
-    check(&scene, "card, played");
-    assert!(scene.texts().contains(&format!("{} points today", run::signed(today.score.unwrap())).as_str()) && scene.texts().contains(&"Calibration"));
-    assert!(scene.items.iter().any(|i| matches!(i, Item::Icon { icon: Icon::Check, .. })) && scene.items.iter().any(|i| matches!(i, Item::Curve { .. })));
-    assert_eq!((picker_step(1, 0), picker_step(0, -1), picker_step(0, 1), picker_step(-1, 0)), (Place::Drills, Place::Drills, Place::Sharp, Place::Sharp));
+fn the_note_is_one_quiet_screen() {
+    use note::{Face, Press};
+    let habits = vec![("Exercise".to_string(), Some(true)), ("Metacognitive distancing".to_string(), None)];
+    let face = Face { date: Some(day(6)), day: Some(3), habits, chars: 45, dismiss: "Snooze 15 min".into(), ..Face::default() };
+    let laid = face.lay();
+    check(&laid.scene, "note");
+    // The date, the five words, the habits' names, More, the dismiss text and Save: no counter sentence, no hint,
+    // no streak, no game card.
+    assert_eq!(laid.scene.texts(), ["Monday, 07.12.2026", "Bad", "Ok", "Decent", "Great", "Perfect", "Exercise", "Metacognitive distancing", "More", "Save", "Snooze 15 min"]);
+    // Only the chosen word is tinted, in its own colour; each habit has a check and a cross.
+    let tinted: Vec<Color> = laid.scene.items.iter().filter_map(|i| if let Item::Fill { color, .. } = i { (0..5).any(|d| color.alpha(1.0) == Color::day(d)).then_some(*color) } else { None }).collect();
+    assert_eq!(tinted, [Color::day(3).alpha(0.2)]);
+    // The chosen word itself stays in the text colour: no day colour carries a word at this size.
+    assert!(laid.scene.items.iter().all(|i| !matches!(i, Item::Text { color, .. } if (0..5).any(|d| *color == Color::day(d)))));
+    let icons = |icon: Icon| laid.scene.items.iter().filter(|i| matches!(i, Item::Icon { icon: j, .. } if *j == icon)).count();
+    assert_eq!((icons(Icon::Check), icons(Icon::X), icons(Icon::SlidersVertical)), (2, 2, 1));
+    // Half the floor: the hairline under the note is half full; Save waits at 45%.
+    let (x, y, w, h) = laid.note;
+    let lines: Vec<f32> = laid.scene.items.iter().filter_map(|i| if let Item::Fill { y: fy, w: fw, h: 1.0, .. } = i { (*fy == y + h + 12.0).then_some(*fw) } else { None }).collect();
+    assert_eq!(lines, [w, (w / 2.0).round()]);
+    assert!(laid.scene.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == ACTION.alpha(0.45))));
+    assert_eq!((x, w), (note::SIDE, note::INNER));
+    // Every press lands where it is drawn; a check or a cross takes it on the whole 32 pt square around its circle.
+    let yes = laid.scene.hit_of(Action::Note(Press::Yes(0))).unwrap();
+    assert_eq!((yes.w, yes.h), (32.0, 32.0));
+    for a in [Action::Note(Press::Day(0)), Action::Note(Press::Yes(1)), Action::Note(Press::No(0)), Action::Note(Press::Habit(1)), Action::Note(Press::More), Action::Dismiss, Action::Note(Press::Save)] {
+        let hit = laid.scene.hit_of(a).unwrap();
+        assert_eq!(laid.scene.action_at(hit.x + hit.w / 2.0, hit.y + hit.h / 2.0), Some(a), "{a:?}");
+    }
+    // Complete: the floor full, Save lit; a failed save says so above the footer, and the panel grows by its line.
+    let done = Face { chars: 120, complete: true, ..face.clone() }.lay();
+    assert!(done.scene.items.iter().any(|i| matches!(i, Item::Fill { color, .. } if *color == ACTION)));
+    let failed = Face { error: true, ..face.clone() }.lay();
+    check(&failed.scene, "note, failed");
+    assert!(failed.scene.texts().contains(&note::ERROR_TEXT) && failed.scene.h > laid.scene.h);
+}
+
+#[test]
+fn many_habits_wrap_and_none_leave_no_gap() {
+    use note::{Face, Press};
+    let few = Face { dismiss: "Close".into(), ..Face::default() }.lay();
+    let habits: Vec<(String, Option<bool>)> = ["Exercise", "Metacognitive distancing", "Read 20 pages", "No sugar", "Walk after lunch", "Stretch"].iter().map(|n| (n.to_string(), Some(false))).collect();
+    let many = Face { habits, dismiss: "Close".into(), ..Face::default() }.lay();
+    check(&many.scene, "note, six habits");
+    assert!(many.note.1 > few.note.1 + 2.0 * 32.0, "the note moves down by the habits' lines");
+    // Nothing overlaps: every press has its own room.
+    for (i, a) in many.scene.hits.iter().enumerate() {
+        for b in &many.scene.hits[i + 1..] {
+            let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+            assert!(apart, "{:?} and {:?}", a.action, b.action);
+        }
+        assert!(a.x >= 0.0 && a.x + a.w <= note::W, "{:?}", a.action);
+    }
+    // The keyboard goes top down and round: the day, each habit, the note, More, the dismiss text, Save.
+    let stops = note::stops(Some(2), 2);
+    assert_eq!(stops, [Some(Action::Note(Press::Day(2))), Some(Action::Note(Press::Habit(0))), Some(Action::Note(Press::Habit(1))), None, Some(Action::Note(Press::More)), Some(Action::Dismiss), Some(Action::Note(Press::Save))]);
+    assert_eq!(note::tab(None, None, 0, false), Some(Action::Note(Press::More)));
+    assert_eq!(note::tab(Some(Action::Note(Press::Save)), None, 0, false), Some(Action::Note(Press::Day(0))));
+    assert_eq!(note::tab(Some(Action::Note(Press::Day(4))), Some(4), 1, true), Some(Action::Note(Press::Save)));
+    assert_eq!(note::tab(Some(Action::Note(Press::Yes(0))), None, 1, false), None);
+    // The arrows: along the day's words and no further, Yes and No on a habit, nothing elsewhere.
+    let arrow = |at, by| note::arrow(Some(Action::Note(at)), by);
+    assert_eq!((arrow(Press::Day(3), 1), arrow(Press::Day(4), 1), arrow(Press::Day(0), -1)), (Some(Action::Note(Press::Day(4))), Some(Action::Note(Press::Day(4))), Some(Action::Note(Press::Day(0)))));
+    assert_eq!((arrow(Press::Habit(1), -1), arrow(Press::Habit(1), 1)), (Some(Action::Note(Press::Yes(1))), Some(Action::Note(Press::No(1)))));
+    assert_eq!((arrow(Press::More, 1), note::arrow(None, 1)), (None, None));
+}
+
+#[test]
+fn presses_fill_the_draft_and_the_face_shows_it() {
+    use crate::journal::Draft;
+    use crate::settings::Habit;
+    use note::{Face, Press};
+    let habits = [Habit { label: "Reading".into(), key: "Read".into() }, Habit { label: "Walk".into(), key: "Walk".into() }];
+    let mut draft = Draft::default();
+    let note = "x".repeat(crate::journal::MIN_CHARS);
+    assert!(!Face::of(&draft, &habits, note.clone(), day(0)).complete);
+    // The day, a cross, a name (unanswered to Yes); More, Save, a word or a habit that is not there change nothing.
+    for (press, changed) in [(Press::Day(2), true), (Press::No(0), true), (Press::Habit(1), true), (Press::More, false), (Press::Save, false), (Press::Day(5), false), (Press::Yes(2), false)] {
+        assert_eq!(press.apply(&mut draft, &habits), changed, "{press:?}");
+    }
+    let face = Face::of(&draft, &habits, note.clone(), day(0));
+    assert_eq!((face.date, face.day, face.chars, face.complete), (Some(day(0)), Some(2), note.len(), true));
+    assert_eq!(face.habits, [("Reading".to_string(), Some(false)), ("Walk".to_string(), Some(true))]);
+    assert!(!Face::of(&draft, &habits, "short".into(), day(0)).complete);
 }
 
 #[test]
 fn back_dismiss_and_escape_leave_the_game() {
     let mut s = game(GameId::Groups, day(0));
-    s.set_dismiss("Close");
+    s.set_exits(Exits { dismiss: "Close".into(), ..Exits::default() });
     assert_eq!(footer(&s).0, "Close");
+    // As a step of the evening: Skip on the left and nothing on the right until there is a way on.
+    let mut flow = game(GameId::Groups, day(0));
+    flow.set_exits(Exits { dismiss: "Skip".into(), done: "Done".into(), skip: None });
+    let scene = flow.scene();
+    assert!(scene.texts().contains(&"Skip") && !scene.texts().contains(&"Skip to note") && scene.hit_of(Action::Proceed).is_none());
+    assert_eq!(flow.key(Key::Enter, false).max(Outcome::Redraw), Outcome::Redraw);
+    let mut summary = Session::new(Place::Sharp, day(0), None);
+    summary.set_exits(Exits { dismiss: "Skip".into(), done: "Done".into(), skip: None });
+    (0..ROUNDS).for_each(|_| {
+        answer(&mut summary, true);
+        press(&mut summary, Action::Proceed);
+    });
+    assert_eq!(footer(&summary), ("All drills".to_string(), "Done".to_string()));
+    assert_eq!(press(&mut summary, Action::Proceed), Outcome::Back);
     assert_eq!(press(&mut s, Action::Back), Outcome::Back);
     assert_eq!(press(&mut s, Action::Dismiss), Outcome::Dismiss);
     assert_eq!(s.key(Key::Escape, false), Outcome::Back);
@@ -1111,44 +1192,13 @@ fn trivia_marks_right_and_wrong_and_says_why() {
 // font, icons and lane), over a black desktop with a wash of colour, as a panel sits on glass; `every-flaw.html` and
 // its like show each question a drill can deal, answered.
 
-/// The evening note around its card, as the Windows app lays it out (`livae-win`, journal.rs).
-fn note(today: &Card) -> Scene {
-    const SIDE: f32 = 40.0;
-    const ROOM: f32 = 640.0;
-    let mut s = Scene::new(720.0, 0.0);
-    s.text("Friday, 04.12.2026", SIDE, 36.0, 300.0, 28.0, LABEL, SECONDARY, Align::Left);
-    let mut right = SIDE + ROOM;
-    for (i, label) in crate::journal::DAY_LABELS.iter().enumerate().rev() {
-        let w = Style { weight: Weight::Medium, ..SMALL }.width(label).ceil() + 24.0;
-        right -= w;
-        s.fill(right, 36.0, w, 28.0, 14.0, if i == 3 { Color::day(3) } else { Color::white(0.06) });
-        s.text(*label, right, 36.0, w, 28.0, Style { weight: Weight::Medium, ..SMALL }, if i == 3 { Color::black(1.0) } else { SECONDARY }, Align::Center);
-        right -= 6.0;
-    }
-    let card = picker(ROOM, today, None, None);
-    s.items.extend(card.items.into_iter().map(|i| i.moved(SIDE, 86.0)));
-    let note = 86.0 + PICKER_HEIGHT + 26.0;
-    s.fill(SIDE - 12.0, note - 12.0, ROOM + 24.0, 202.0, R_CONTROL, Color::black(1.0));
-    s.text("What did today teach you?", SIDE, note, ROOM, 36.0, Style::new(24.0, Weight::Regular, 36.0), TERTIARY, Align::Left);
-    let rule = note + 210.0;
-    s.fill(SIDE, rule, ROOM, 1.0, 0.0, Color::white(0.08));
-    let y = rule + 19.0;
-    let mut x = SIDE;
-    for (name, yes) in [("Exercise", true), ("Read 20 pages", false)] {
-        s.stroke(x, y + 12.0, 16.0, 16.0, 4.0, 1.0, Color::white(0.4));
-        if yes {
-            s.fill(x, y + 12.0, 16.0, 16.0, 4.0, GREEN);
-            s.icon(Icon::Check, x + 2.0, y + 14.0, 12.0, Color::black(1.0));
-        }
-        let w = LABEL.width(name).ceil();
-        s.text(name, x + 24.0, y, w + 2.0, 40.0, LABEL, SECONDARY, Align::Left);
-        x += 24.0 + w + 16.0;
-    }
-    s.fill(SIDE + ROOM - 96.0, y, 96.0, 40.0, 12.0, Color::white(0.06));
-    s.text("Save", SIDE + ROOM - 96.0, y, 96.0, 40.0, BUTTON, TEXT.alpha(0.45), Align::Center);
-    s.text("0 / 90", SIDE + ROOM - 170.0, y, 62.0, 40.0, LABEL, TERTIARY, Align::Right);
-    s.text("Snooze 15 min", SIDE + ROOM - 290.0, y, 104.0, 40.0, BUTTON, SECONDARY, Align::Right);
-    s.h = y + 68.0;
+/// The evening note's one screen, with its placeholder or a note in the open writing area.
+fn note(face: &note::Face, text: &str) -> Scene {
+    let laid = face.lay();
+    let mut s = laid.scene;
+    let (x, y, w, h) = laid.note;
+    let (shown, color) = if text.is_empty() { (note::PLACEHOLDER, TERTIARY) } else { (text, TEXT) };
+    s.paragraph(shown, x, y, w, h, Style::new(note::NOTE_SIZE, Weight::Regular, note::NOTE_LINE), color, Align::Left);
     s
 }
 
@@ -1254,9 +1304,13 @@ fn games_proof() {
     let log = practised(date);
     let mut before = log.clone();
     before.rounds.retain(|r| r.day != state::key(date));
-    add("note-1-first-evening", &note(&Card::default()));
-    add("note-2-before", &note(&Card::of(&before, date)));
-    add("note-3-played", &note(&Card::of(&log, date)));
+    let first = note::Face { date: Some(date), habits: vec![("Exercise".to_string(), None), ("Metacognitive distancing".to_string(), None)], dismiss: "Snooze 15 min".into(), ..note::Face::default() };
+    add("note-1-empty", &note(&first, ""));
+    let typed = "Long day, but the hard part finally moved. Walked after lunch and";
+    add("note-2-typing", &note(&note::Face { day: Some(3), habits: vec![("Exercise".to_string(), Some(true)), ("Metacognitive distancing".to_string(), Some(false))], chars: typed.chars().count(), ..first.clone() }, typed));
+    let done = "Long day, but the hard part finally moved. Walked after lunch and the afternoon felt calmer.";
+    add("note-3-ready", &note(&note::Face { day: Some(3), habits: vec![("Exercise".to_string(), Some(true)), ("Metacognitive distancing".to_string(), Some(false))], chars: done.chars().count(), complete: true, ..first.clone() }, done));
+    add("note-4-failed", &note(&note::Face { day: Some(1), habits: vec![("Exercise".to_string(), Some(true)), ("Metacognitive distancing".to_string(), Some(false))], chars: done.chars().count(), complete: true, error: true, ..first.clone() }, done));
     let mut s = Session::new(Place::Drills, date, None);
     s.log = before;
     s.open(Place::Sharp);

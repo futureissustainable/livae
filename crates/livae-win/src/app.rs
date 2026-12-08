@@ -471,8 +471,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                     T_BLINK => {
                         let a = launcher::blink();
                         let b = clipboard::blink();
-                        let c = journal::blink();
-                        if !a && !b && !c {
+                        if !a && !b {
                             let _ = KillTimer(Some(hwnd), T_BLINK);
                         }
                     }

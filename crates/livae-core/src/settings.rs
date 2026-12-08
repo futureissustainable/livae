@@ -161,7 +161,7 @@ impl Breaks {
 
 /// The evening prompt (Vesper's rhythm): ask at 20:00, snooze 15 min, ask again every 3 min.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, from = "JournalFile")]
 pub struct Journal {
     pub enabled: bool,
     /// "HH:MM", local time.
@@ -172,10 +172,112 @@ pub struct Journal {
     pub file: String,
     /// The daily Yes/No check-ins, in the order shown.
     pub habits: Vec<Habit>,
-    /// The day's game in the evening note: Daily Sharp and all drills (`livae_core::games`).
-    pub games: bool,
+    /// What the evening popup shows, one thing at a time: the journal, today's drill, or one after the other.
+    pub evening: EveningFlow,
+    /// The drills the evening deals from, and how it picks today's.
+    pub drills: DrillPool,
     /// While the note is snoozed, a small countdown capsule at the top of the screen; a click opens the note early.
     pub snooze_pill: bool,
+}
+
+/// The evening popup's order (Mateus, 07.12.2026). It is only ever one thing at a time: the journal or a drill.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EveningFlow {
+    /// The journal, closed by Save.
+    JournalOnly,
+    /// The journal; Save moves on to today's drill, which can be skipped.
+    #[default]
+    JournalThenGame,
+    /// Today's drill (or Skip), then the journal.
+    GameThenJournal,
+    /// Today's drill only.
+    GameOnly,
+}
+
+impl EveningFlow {
+    pub const ALL: [EveningFlow; 4] = [EveningFlow::JournalOnly, EveningFlow::JournalThenGame, EveningFlow::GameThenJournal, EveningFlow::GameOnly];
+
+    /// The name in Settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            EveningFlow::JournalOnly => "Journal only",
+            EveningFlow::JournalThenGame => "Journal, then drill",
+            EveningFlow::GameThenJournal => "Drill, then journal",
+            EveningFlow::GameOnly => "Drill only",
+        }
+    }
+}
+
+/// How the evening picks today's drill from the pool.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DrillMode {
+    /// One of the pool, dealt from the date (the same on the Mac and the PC), none twice before the pool is used up.
+    #[default]
+    Random,
+    /// Always `pick`.
+    Pick,
+}
+
+/// The drills the evening deals from. Ids as after `--game`: "sharp" (the day's three rounds) and the games' own
+/// ("flaw", "dial", "verdict", "digits", "groups", "lexis", "pulse", "chrono", "trivia").
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DrillPool {
+    pub pool: Vec<String>,
+    pub mode: DrillMode,
+    /// The drill `Pick` always deals.
+    pub pick: String,
+}
+
+impl Default for DrillPool {
+    /// Daily Sharp and the four judgment drills; the five older games join when ticked.
+    fn default() -> Self {
+        Self { pool: ["sharp", "flaw", "dial", "verdict", "digits"].map(String::from).to_vec(), mode: DrillMode::Random, pick: "sharp".into() }
+    }
+}
+
+/// `[journal]` as written. Files from before the evening flow had `games = false` to hide the games: that still
+/// means the journal alone, unless `evening` says otherwise.
+#[derive(Deserialize)]
+#[serde(default)]
+struct JournalFile {
+    enabled: bool,
+    at: String,
+    snooze_min: u32,
+    nag_min: u32,
+    file: String,
+    habits: Vec<Habit>,
+    evening: Option<EveningFlow>,
+    drills: DrillPool,
+    snooze_pill: bool,
+    games: Option<bool>,
+}
+
+impl Default for JournalFile {
+    fn default() -> Self {
+        let j = Journal::default();
+        Self {
+            enabled: j.enabled,
+            at: j.at,
+            snooze_min: j.snooze_min,
+            nag_min: j.nag_min,
+            file: j.file,
+            habits: j.habits,
+            evening: None,
+            drills: j.drills,
+            snooze_pill: j.snooze_pill,
+            games: None,
+        }
+    }
+}
+
+impl From<JournalFile> for Journal {
+    fn from(f: JournalFile) -> Self {
+        let evening = f.evening.unwrap_or(if f.games == Some(false) { EveningFlow::JournalOnly } else { EveningFlow::default() });
+        Self { enabled: f.enabled, at: f.at, snooze_min: f.snooze_min, nag_min: f.nag_min, file: f.file, habits: f.habits, evening, drills: f.drills, snooze_pill: f.snooze_pill }
+    }
 }
 
 /// One daily check-in. `key` is its line name in the journal file ("Exercise: Yes"), so Vesper's entries keep
@@ -188,12 +290,22 @@ pub struct Habit {
 
 impl Journal {
     pub fn defaults_for(platform: Platform) -> Self {
-        // Off until turned on in Settings; no habits until "+" adds them.
+        // Off until turned on in Settings; no habits until Settings adds them.
         let file = match platform {
             Platform::Mac => "~/Documents/Journal.md",
             Platform::Windows => "~\\Documents\\Journal.md",
         };
-        Self { enabled: false, at: "20:00".into(), snooze_min: 15, nag_min: 3, file: file.into(), habits: Vec::new(), games: true, snooze_pill: true }
+        Self {
+            enabled: false,
+            at: "20:00".into(),
+            snooze_min: 15,
+            nag_min: 3,
+            file: file.into(),
+            habits: Vec::new(),
+            evening: EveningFlow::default(),
+            drills: DrillPool::default(),
+            snooze_pill: true,
+        }
     }
 
     /// When the prompt asks, and how long a snooze and a nag last.
@@ -313,13 +425,33 @@ mod tests {
         let s = parse("glass = 0.5\n[breaks]\nmini_every_min = 90\n[journal]\nat = \"21:30\"\n").unwrap();
         assert_eq!((s.breaks.rules().every, s.breaks.mini_seconds, s.journal.schedule().at.to_string()), (5400.0, 20, "21:30:00".into()));
         assert_eq!(s.journal.habits, Journal::default().habits);
-        // The games and the snooze capsule are on unless turned off; a file from before them reads as on.
-        assert!(Journal::default().games && Journal::default().snooze_pill);
-        assert!(s.journal.games && s.journal.snooze_pill);
-        let off = parse("[journal]\nenabled = true\ngames = false\nsnooze_pill = false\n").unwrap().journal;
-        assert_eq!((off.enabled, off.games, off.snooze_pill, off.snooze_min), (true, false, false, 15));
+        // The capsule is on unless turned off; a file from before the evening flow reads as journal, then drill.
+        assert!(Journal::default().snooze_pill && s.journal.snooze_pill);
+        assert_eq!((s.journal.evening, &s.journal.drills), (EveningFlow::JournalThenGame, &DrillPool::default()));
+        let off = parse("[journal]\nenabled = true\nsnooze_pill = false\n").unwrap().journal;
+        assert_eq!((off.enabled, off.snooze_pill, off.snooze_min), (true, false, 15));
         let text = toml::to_string_pretty(&Settings::defaults_for(Platform::Windows)).unwrap();
-        assert!(text.contains("games = true") && text.contains("snooze_pill = true"), "{text}");
+        assert!(text.contains("evening = \"journal-then-game\"") && text.contains("snooze_pill = true") && !text.contains("games ="), "{text}");
+    }
+
+    #[test]
+    fn the_evening_flow_and_the_drill_pool_round_trip() {
+        // `games = false` from before the flow meant the journal alone, and still does; a written flow wins.
+        assert_eq!(parse("[journal]\ngames = false\n").unwrap().journal.evening, EveningFlow::JournalOnly);
+        assert_eq!(parse("[journal]\ngames = true\n").unwrap().journal.evening, EveningFlow::JournalThenGame);
+        assert_eq!(parse("[journal]\ngames = false\nevening = \"game-only\"\n").unwrap().journal.evening, EveningFlow::GameOnly);
+        assert!(parse("[journal]\nevening = \"games\"\n").is_none());
+        let s = parse("[journal]\nevening = \"game-then-journal\"\n[journal.drills]\npool = [\"lexis\"]\nmode = \"pick\"\npick = \"flaw\"\n").unwrap();
+        assert_eq!(s.journal.evening, EveningFlow::GameThenJournal);
+        assert_eq!(s.journal.drills, DrillPool { pool: vec!["lexis".into()], mode: DrillMode::Pick, pick: "flaw".into() });
+        // A partial pool table keeps the rest of its defaults.
+        assert_eq!(parse("[journal.drills]\nmode = \"pick\"\n").unwrap().journal.drills.pool, DrillPool::default().pool);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        save(&path, &s, "").unwrap();
+        assert_eq!(load(&path), s);
+        let labels: std::collections::HashSet<&str> = EveningFlow::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(labels.len(), 4);
     }
 
     #[test]
